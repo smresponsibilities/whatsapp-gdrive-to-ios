@@ -227,11 +227,7 @@ pub fn collect_media_items(
     let mut items = Vec::new();
     let mut unresolved = 0usize;
     for rel in paths {
-        let base = rel
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(&rel)
-            .to_string();
+        let base = rel.rsplit(['/', '\\']).next().unwrap_or(&rel).to_string();
         if let Some(source) = index.get(&base) {
             items.push(MediaItem {
                 source_path: source.clone(),
