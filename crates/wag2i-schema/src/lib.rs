@@ -1,6 +1,7 @@
-//! Converts Android `msgstore.db` (chat, jid, message) into an iOS CoreData
-//! `ChatStorage.sqlite` schema (ZWACHATSESSION, ZWAMESSAGE, ZWAMEDIAITEM),
-//! adjusting Unix timestamps (1970) to Apple CoreData timestamps (2001).
+//! Converts Android `msgstore.db` (chat, jid, message, message_media) into an
+//! iOS CoreData `ChatStorage.sqlite` schema (ZWACHATSESSION, ZWAMESSAGE,
+//! ZWAMEDIAITEM), adjusting Unix timestamps (1970) to Apple CoreData
+//! timestamps (2001).
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -23,6 +24,7 @@ pub struct ConversionReport {
     pub chats_migrated: usize,
     pub messages_migrated: usize,
     pub media_rows_detected: usize,
+    pub media_migrated: usize,
     pub dry_run: bool,
 }
 
@@ -145,6 +147,34 @@ pub fn convert_msgstore_to_ios(
 
     let media_rows_detected = messages.iter().filter(|m| m.5 != 0).count();
 
+    // Media rows: message_media -> ZWAMEDIAITEM. Skipped entirely when the
+    // Android schema predates the table or lacks the join columns.
+    let mut media_rows: Vec<(Option<String>, String, i64)> = Vec::new();
+    if has_column(&src, "message_media", "message_row_id")?
+        && has_column(&src, "message_media", "file_path")?
+        && has_column(&src, "message", "_id")?
+        && has_column(&src, "message", "key_id")?
+    {
+        let size_expr = if has_column(&src, "message_media", "file_size")? {
+            "COALESCE(file_size, 0)"
+        } else {
+            "0"
+        };
+        let mut media_stmt = src.prepare(&format!(
+            "SELECT m.key_id, mm.file_path, {size_expr}
+             FROM message_media mm
+             JOIN message m ON mm.message_row_id = m._id
+             WHERE mm.file_path IS NOT NULL"
+        ))?;
+        media_rows = media_stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+
+    let mut media_migrated = 0usize;
+
     if !dry_run {
         let mut dst = Connection::open(ios_db_path)?;
         init_ios_schema(&dst)?;
@@ -187,6 +217,41 @@ pub fn convert_msgstore_to_ios(
                 ],
             )?;
         }
+
+        // Media items: ZWAMEDIAITEM row per message_media, linked via
+        // ZWAMESSAGE.ZMEDIAITEM. ZMEDIALOCALPATH uses the iOS-side relative
+        // path "Message/Media/<basename>" that inject stages files at.
+        let mut used_names = HashMap::<String, i64>::new();
+        for (key_id, file_path, file_size) in &media_rows {
+            let base = file_path
+                .rsplit(|c| c == '/' || c == '\\')
+                .next()
+                .unwrap_or(file_path)
+                .to_string();
+            let n = used_names.entry(base.clone()).or_insert(0);
+            *n += 1;
+            let rel = if *n == 1 {
+                format!("Message/Media/{base}")
+            } else {
+                format!("Message/Media/{base}_{n}")
+            };
+            tx.execute(
+                "INSERT INTO ZWAMEDIAITEM (ZMEDIALOCALPATH, ZTITLE, ZFILESIZE)
+                 VALUES (?1, ?2, ?3)",
+                params![rel, base, file_size],
+            )?;
+            let media_pk = tx.last_insert_rowid();
+            media_migrated += 1;
+            if let Some(kid) = key_id {
+                if !kid.is_empty() {
+                    tx.execute(
+                        "UPDATE ZWAMESSAGE SET ZMEDIAITEM = ?1
+                         WHERE ZSTANZAID = ?2 AND ZMEDIAITEM IS NULL",
+                        params![media_pk, kid],
+                    )?;
+                }
+            }
+        }
         tx.commit()?;
     }
 
@@ -194,6 +259,7 @@ pub fn convert_msgstore_to_ios(
         chats_migrated: chats.len(),
         messages_migrated: messages.len(),
         media_rows_detected,
+        media_migrated,
         dry_run,
     })
 }
@@ -235,6 +301,7 @@ mod tests {
         let report = convert_msgstore_to_ios(&src_path, &dst_path, true).unwrap();
         assert_eq!(report.chats_migrated, 1);
         assert_eq!(report.messages_migrated, 1);
+        assert_eq!(report.media_migrated, 0);
         assert!(report.dry_run);
         assert!(
             !dst_path.exists(),
@@ -251,13 +318,17 @@ mod tests {
         src.execute_batch(
             "CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT);
              CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, archived INTEGER);
-             CREATE TABLE message (chat_row_id INTEGER, from_me INTEGER, key_id TEXT,
-                                   timestamp INTEGER, text_data TEXT, message_type INTEGER);
+             CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, from_me INTEGER,
+                                   key_id TEXT, timestamp INTEGER, text_data TEXT, message_type INTEGER);
+             CREATE TABLE message_media (_id INTEGER PRIMARY KEY, message_row_id INTEGER,
+                                         file_path TEXT, file_size INTEGER);
              INSERT INTO jid VALUES (1, '15550001111@s.whatsapp.net'), (2, 'group123@g.us');
              INSERT INTO chat VALUES (10, 1, 'Alice', 0), (20, 2, NULL, 1);
-             INSERT INTO message VALUES (10, 0, 'K1', 1700000000000, 'hi', 0),
-                                        (10, 1, 'K2', 1700000005000, NULL, 1),
-                                        (20, 1, 'K3', 1700000010000, 'yo', 0);",
+             INSERT INTO message VALUES (1, 10, 0, 'K1', 1700000000000, 'hi', 0),
+                                        (2, 10, 1, 'K2', 1700000005000, NULL, 1),
+                                        (3, 20, 1, 'K3', 1700000010000, 'yo', 0);
+             INSERT INTO message_media
+                 VALUES (1, 2, 'WhatsApp/Media/WhatsApp Images/IMG-1001.jpg', 12345);",
         )
         .unwrap();
         drop(src);
@@ -266,6 +337,7 @@ mod tests {
         assert_eq!(report.chats_migrated, 2);
         assert_eq!(report.messages_migrated, 3);
         assert_eq!(report.media_rows_detected, 1);
+        assert_eq!(report.media_migrated, 1);
         assert!(!report.dry_run);
         assert!(dst_path.exists());
 
@@ -278,6 +350,31 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM ZWAMESSAGE", [], |r| r.get(0))
             .unwrap();
         assert_eq!(msg_count, 3);
+
+        let media_count: i64 = ios
+            .query_row("SELECT COUNT(*) FROM ZWAMEDIAITEM", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(media_count, 1);
+        let local: String = ios
+            .query_row(
+                "SELECT ZMEDIALOCALPATH FROM ZWAMEDIAITEM",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(local, "Message/Media/IMG-1001.jpg");
+        let size: i64 = ios
+            .query_row("SELECT ZFILESIZE FROM ZWAMEDIAITEM", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(size, 12345);
+        let linked: Option<i64> = ios
+            .query_row(
+                "SELECT ZMEDIAITEM FROM ZWAMESSAGE WHERE ZSTANZAID = 'K2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(linked.is_some(), "media message must link to ZWAMEDIAITEM");
 
         // ZSORT must start at 1 and increase strictly per chat session.
         let sorts = ios
@@ -319,6 +416,7 @@ mod tests {
         assert_eq!(report.chats_migrated, 1);
         assert_eq!(report.messages_migrated, 1);
         assert_eq!(report.media_rows_detected, 0);
+        assert_eq!(report.media_migrated, 0);
         assert!(dst_path.exists());
 
         let _ = std::fs::remove_file(src_path);

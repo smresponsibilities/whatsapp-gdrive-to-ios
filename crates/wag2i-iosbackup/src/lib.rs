@@ -1,8 +1,9 @@
 //! Windows Apple Devices / iTunes backup discovery and a safe staged
-//! `Manifest.db` patcher for ChatStorage.sqlite.
+//! `Manifest.db` patcher for ChatStorage.sqlite and WhatsApp media.
 
 use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -71,6 +72,49 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), BackupError> {
     Ok(())
 }
 
+/// Updates Manifest.db for (domain, relativePath). An existing row keeps its
+/// MBFile blob byte-for-byte and only gets domain/relativePath/flags
+/// normalised; without an existing row, `allow_new` inserts one with an empty
+/// blob, otherwise the caller is refused. fileID is stored as the raw 20-byte
+/// blob, as iTunes does.
+fn upsert_files_row(
+    manifest_path: &Path,
+    file_id: &str,
+    domain: &str,
+    relative_path: &str,
+    allow_new: bool,
+) -> Result<(), BackupError> {
+    let conn = Connection::open(manifest_path)?;
+    let id_blob = hex::decode(file_id).expect("compute_file_id returns valid hex");
+    let existing: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT file FROM Files WHERE fileID = ?1",
+            params![&id_blob],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    match existing {
+        Some(blob) => {
+            conn.execute(
+                "UPDATE Files SET domain = ?2, relativePath = ?3, flags = 1, file = ?4 WHERE fileID = ?1",
+                params![&id_blob, domain, relative_path, blob],
+            )?;
+        }
+        None => {
+            if !allow_new {
+                return Err(BackupError::MissingManifestRow(file_id.to_string()));
+            }
+            conn.execute(
+                "INSERT INTO Files (fileID, domain, relativePath, flags, file)
+                 VALUES (?1, ?2, ?3, 1, X'')",
+                params![&id_blob, domain, relative_path],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Stages a full copy of `source_backup_dir` into `staged_backup_dir` (the
 /// source is never modified), writes the new ChatStorage.sqlite at its SHA-1
 /// fileID, and patches the staged Manifest.db.
@@ -112,29 +156,102 @@ pub fn stage_and_inject_chat_storage(
     let target_file = target_dir.join(&file_id);
     fs::copy(new_chat_storage, &target_file)?;
 
-    // Manifest.db stores fileID as the raw 20-byte SHA-1 blob, as iTunes does.
-    let id_blob = hex::decode(&file_id).expect("compute_file_id returns valid hex");
-    let staged_manifest = staged_backup_dir.join("Manifest.db");
-    let conn = Connection::open(&staged_manifest)?;
-    let existing_blob: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT file FROM Files WHERE fileID = ?1",
-            params![&id_blob],
-            |r| r.get(0),
-        )
-        .optional()?;
-
-    let Some(blob) = existing_blob else {
-        return Err(BackupError::MissingManifestRow(file_id));
-    };
-
-    // Preserve the existing MBFile blob byte-for-byte; only normalise the row.
-    conn.execute(
-        "UPDATE Files SET domain = ?2, relativePath = ?3, flags = 1, file = ?4 WHERE fileID = ?1",
-        params![&id_blob, WHATSAPP_DOMAIN, CHAT_STORAGE_REL_PATH, blob],
+    upsert_files_row(
+        &staged_backup_dir.join("Manifest.db"),
+        &file_id,
+        WHATSAPP_DOMAIN,
+        CHAT_STORAGE_REL_PATH,
+        false,
     )?;
 
     Ok(file_id)
+}
+
+/// A media file to stage: `source_path` on disk and `relative_path` under the
+/// WhatsApp shared domain (e.g. "Message/Media/IMG-1234.jpg").
+#[derive(Debug, Clone)]
+pub struct MediaItem {
+    pub source_path: PathBuf,
+    pub relative_path: String,
+}
+
+/// Copies each media file into `backup_dir` under its SHA-1 fileID and
+/// registers it in Manifest.db. Existing rows keep their MBFile blob; new rows
+/// get an empty blob. `dry_run` reports the count and touches nothing.
+pub fn stage_media(backup_dir: &Path, items: &[MediaItem], dry_run: bool) -> Result<usize, BackupError> {
+    if !backup_dir.join("Manifest.db").exists() {
+        return Err(BackupError::MissingManifest(backup_dir.to_path_buf()));
+    }
+    if dry_run {
+        return Ok(items.len());
+    }
+    let mut staged = 0usize;
+    for item in items {
+        let file_id = compute_file_id(WHATSAPP_DOMAIN, &item.relative_path);
+        let target_dir = backup_dir.join(&file_id[..2]);
+        fs::create_dir_all(&target_dir)?;
+        fs::copy(&item.source_path, target_dir.join(&file_id))?;
+        upsert_files_row(
+            &backup_dir.join("Manifest.db"),
+            &file_id,
+            WHATSAPP_DOMAIN,
+            &item.relative_path,
+            true,
+        )?;
+        staged += 1;
+    }
+    Ok(staged)
+}
+
+/// Reads `ZWAMEDIAITEM` rows from a converted ChatStorage.sqlite and resolves
+/// each item's file by basename under `media_dir` (searched recursively).
+/// Returns the resolvable items plus how many paths had no matching file.
+pub fn collect_media_items(
+    chat_storage: &Path,
+    media_dir: &Path,
+) -> Result<(Vec<MediaItem>, usize), BackupError> {
+    let conn = Connection::open(chat_storage)?;
+    let mut stmt = conn.prepare(
+        "SELECT ZMEDIALOCALPATH FROM ZWAMEDIAITEM WHERE ZMEDIALOCALPATH IS NOT NULL",
+    )?;
+    let paths: Vec<String> = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut index = HashMap::new();
+    index_files(media_dir, &mut index)?;
+
+    let mut items = Vec::new();
+    let mut unresolved = 0usize;
+    for rel in paths {
+        let base = rel
+            .rsplit(|c| c == '/' || c == '\\')
+            .next()
+            .unwrap_or(&rel)
+            .to_string();
+        if let Some(source) = index.get(&base) {
+            items.push(MediaItem {
+                source_path: source.clone(),
+                relative_path: rel,
+            });
+        } else {
+            unresolved += 1;
+        }
+    }
+    Ok((items, unresolved))
+}
+
+fn index_files(dir: &Path, index: &mut HashMap<String, PathBuf>) -> Result<(), BackupError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            index_files(&path, index)?;
+        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            index.insert(name.to_string(), path);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -295,5 +412,93 @@ mod tests {
         let out = dir.join("out");
         let err = stage_and_inject_chat_storage(&backup, &out, &backup, false, true).unwrap_err();
         assert!(matches!(err, BackupError::MissingManifest(_)));
+    }
+
+    #[test]
+    fn stage_media_copies_files_and_registers_rows() {
+        let dir = temp_dir("media");
+        let backup = mock_backup(&dir);
+        let img = dir.join("IMG-1.jpg");
+        fs::write(&img, b"jpeg-bytes").unwrap();
+
+        let items = vec![MediaItem {
+            source_path: img,
+            relative_path: "Message/Media/IMG-1.jpg".into(),
+        }];
+        let staged = stage_media(&backup, &items, false).unwrap();
+        assert_eq!(staged, 1);
+
+        let fid = compute_file_id(WHATSAPP_DOMAIN, "Message/Media/IMG-1.jpg");
+        assert_eq!(
+            fs::read(backup.join(&fid[..2]).join(&fid)).unwrap(),
+            b"jpeg-bytes"
+        );
+
+        let conn = Connection::open(backup.join("Manifest.db")).unwrap();
+        let domain: String = conn
+            .query_row(
+                "SELECT domain FROM Files WHERE fileID = ?1",
+                params![hex::decode(fid).unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(domain, WHATSAPP_DOMAIN);
+        let rel: String = conn
+            .query_row(
+                "SELECT relativePath FROM Files WHERE fileID = ?1",
+                params![hex::decode(fid).unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rel, "Message/Media/IMG-1.jpg");
+
+        drop(conn);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stage_media_dry_run_touches_nothing() {
+        let dir = temp_dir("mediadry");
+        let backup = mock_backup(&dir);
+        let manifest_before = fs::read(backup.join("Manifest.db")).unwrap();
+
+        let items = vec![MediaItem {
+            source_path: dir.join("x.jpg"),
+            relative_path: "Message/Media/x.jpg".into(),
+        }];
+        let n = stage_media(&backup, &items, true).unwrap();
+        assert_eq!(n, 1);
+
+        let fid = compute_file_id(WHATSAPP_DOMAIN, "Message/Media/x.jpg");
+        assert!(!backup.join(&fid[..2]).exists());
+        assert_eq!(fs::read(backup.join("Manifest.db")).unwrap(), manifest_before);
+    }
+
+    #[test]
+    fn collect_media_items_resolves_by_basename() {
+        let dir = temp_dir("collect");
+        let chat = dir.join("ChatStorage.sqlite");
+        let conn = Connection::open(&chat).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ZWAMEDIAITEM (Z_PK INTEGER PRIMARY KEY AUTOINCREMENT,
+                                        ZMEDIALOCALPATH TEXT, ZTITLE TEXT, ZFILESIZE INTEGER DEFAULT 0);
+             INSERT INTO ZWAMEDIAITEM (ZMEDIALOCALPATH)
+                 VALUES ('Message/Media/IMG-1.jpg'), ('Message/Media/missing.jpg');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let media_dir = dir.join("media");
+        fs::create_dir_all(media_dir.join("deep/nest")).unwrap();
+        fs::write(media_dir.join("deep/nest/IMG-1.jpg"), b"x").unwrap();
+
+        let (items, unresolved) = collect_media_items(&chat, &media_dir).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(unresolved, 1);
+        assert_eq!(
+            items[0].source_path.file_name().unwrap(),
+            std::ffi::OsStr::new("IMG-1.jpg")
+        );
+        assert_eq!(items[0].relative_path, "Message/Media/IMG-1.jpg");
     }
 }

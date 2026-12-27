@@ -42,6 +42,11 @@ the backup into `--out-backup` and patches the copy.
 # Stage a patched copy of the backup (recommended).
 wag2i inject --backup <UDID-dir> --out-backup <staged-dir> --chat-storage ChatStorage.sqlite
 
+# Also stage WhatsApp media (e.g. an extracted Android WhatsApp Media folder).
+# Each ZWAMEDIAITEM is copied into the WhatsApp shared domain under
+# Message/Media/<basename> and registered in Manifest.db by SHA-1 fileID.
+wag2i inject --backup <UDID-dir> --out-backup <staged-dir> --chat-storage ChatStorage.sqlite --media-dir <whatsapp-media-dir>
+
 # Preview: reports the fileID, creates no files.
 wag2i inject --backup <UDID-dir> --out-backup <staged-dir> --chat-storage ChatStorage.sqlite --dry-run
 

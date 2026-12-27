@@ -47,6 +47,9 @@ enum Commands {
         /// The converted ChatStorage.sqlite to inject.
         #[arg(long)]
         chat_storage: PathBuf,
+        /// Optional directory with Android WhatsApp media files to stage too.
+        #[arg(long)]
+        media_dir: Option<PathBuf>,
         /// Report what would happen; creates no files.
         #[arg(long)]
         dry_run: bool,
@@ -96,6 +99,7 @@ fn main() -> Result<()> {
             backup,
             out_backup,
             chat_storage,
+            media_dir,
             dry_run,
             force,
         } => {
@@ -110,6 +114,22 @@ fn main() -> Result<()> {
             println!("[{mode}] fileID = {file_id}");
             if !dry_run {
                 println!("Staged backup: {}", out_backup.display());
+            }
+            if let Some(media_dir) = media_dir {
+                let (items, unresolved) =
+                    wag2i_iosbackup::collect_media_items(&chat_storage, &media_dir)?;
+                if dry_run {
+                    println!(
+                        "[DRY RUN] Would stage {} media item(s) ({} unresolved)",
+                        items.len(),
+                        unresolved
+                    );
+                } else {
+                    let staged = wag2i_iosbackup::stage_media(&out_backup, &items, false)?;
+                    println!(
+                        "[INJECTED] Staged {staged} media item(s) ({unresolved} unresolved)"
+                    );
+                }
             }
         }
     }
