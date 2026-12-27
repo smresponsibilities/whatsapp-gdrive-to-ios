@@ -36,24 +36,23 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Inject ChatStorage.sqlite into an unencrypted local iPhone backup.
-    /// Stages a copy of the backup unless --force is passed.
+    /// Inject ChatStorage.sqlite into a staged copy of an unencrypted iPhone backup.
     Inject {
-        /// The iPhone backup directory (contains Manifest.db).
+        /// Source iPhone backup directory (contains Manifest.db); never modified.
         #[arg(long)]
         backup: PathBuf,
+        /// Directory to stage the patched copy of the backup into.
+        #[arg(long)]
+        out_backup: PathBuf,
         /// The converted ChatStorage.sqlite to inject.
         #[arg(long)]
         chat_storage: PathBuf,
-        /// Stage a full copy of the backup here and patch the copy (recommended).
-        #[arg(long)]
-        out_backup: Option<PathBuf>,
-        /// Inject directly into --backup, mutating the real backup directory.
-        #[arg(long)]
-        force: bool,
         /// Report what would happen; creates no files.
         #[arg(long)]
         dry_run: bool,
+        /// Overwrite an existing --out-backup directory.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -79,8 +78,7 @@ fn main() -> Result<()> {
             let raw = fs::read(&input).with_context(|| format!("cannot read {}", input.display()))?;
             let root_key = wag2i_crypto::parse_hex_key(&key)?;
             let db_bytes = wag2i_crypto::decrypt_crypt15(&raw, &root_key)?;
-            fs::write(&output, &db_bytes)
-                .with_context(|| format!("cannot write {}", output.display()))?;
+            fs::write(&output, &db_bytes).with_context(|| format!("cannot write {}", output.display()))?;
             println!("Decrypted {} bytes -> {}", db_bytes.len(), output.display());
         }
         Commands::Convert {
@@ -88,32 +86,29 @@ fn main() -> Result<()> {
             output,
             dry_run,
         } => {
-            let report =
-                wag2i_schema::convert_msgstore_to_ios(&input, &output, dry_run)
-                    .with_context(|| format!("cannot convert {}", input.display()))?;
+            let report = wag2i_schema::convert_msgstore_to_ios(&input, &output, dry_run)
+                .with_context(|| format!("cannot convert {}", input.display()))?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Inject {
             backup,
-            chat_storage,
             out_backup,
-            force,
+            chat_storage,
             dry_run,
+            force,
         } => {
-            let outcome = wag2i_iosbackup::inject_chat_storage(
+            let file_id = wag2i_iosbackup::stage_and_inject_chat_storage(
                 &backup,
+                &out_backup,
                 &chat_storage,
-                out_backup.as_deref(),
-                force,
                 dry_run,
+                force,
             )?;
             let mode = if dry_run { "DRY RUN" } else { "INJECTED" };
-            println!("[{mode}] fileID = {}", outcome.file_id);
-            println!(
-                "{} {}",
-                if dry_run { "Would stage into" } else { "Staged into" },
-                outcome.staged_backup.display()
-            );
+            println!("[{mode}] fileID = {file_id}");
+            if !dry_run {
+                println!("Staged backup: {}", out_backup.display());
+            }
         }
     }
 

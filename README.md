@@ -7,8 +7,8 @@ Free, local-first Rust CLI to transfer WhatsApp chats from a Google Drive backup
 no paid subscriptions.
 
 No local Rust toolchain is required: GitHub Actions `windows-latest` builds, lints
-and tests every push, and every CI run publishes `wag2i.exe` (with SHA-256) as a
-downloadable artifact.
+and tests every push, and every green CI run publishes `wag2i.exe` (with a
+SHA-256 checksum) as a downloadable artifact.
 
 ## Quick Start (PowerShell)
 
@@ -17,7 +17,7 @@ cargo build --release
 .\target\release\wag2i.exe doctor
 .\target\release\wag2i.exe decrypt --key <64_HEX_KEY> --input msgstore.db.crypt15 --output msgstore.db
 .\target\release\wag2i.exe convert --input msgstore.db --output ChatStorage.sqlite --dry-run
-.\target\release\wag2i.exe inject --backup "$env:APPDATA\Apple Computer\MobileSync\Backup\<UDID>" --chat-storage ChatStorage.sqlite --out-backup "$env:USERPROFILE\Desktop\staged-backup"
+.\target\release\wag2i.exe inject --backup "$env:APPDATA\Apple Computer\MobileSync\Backup\<UDID>" --out-backup "$env:USERPROFILE\Desktop\staged-backup" --chat-storage ChatStorage.sqlite
 ```
 
 Or skip the build entirely: download `wag2i.exe` from the latest green CI run's
@@ -35,22 +35,29 @@ commands above.
 
 ### Safe injection
 
-`wag2i inject` never mutates a real backup directory unless you tell it to:
+`wag2i inject` never touches the real backup directory: it stages a full copy of
+the backup into `--out-backup` and patches the copy.
 
 ```powershell
-# Recommended: stage a full copy of the backup and patch the copy.
-wag2i inject --backup <UDID-dir> --chat-storage ChatStorage.sqlite --out-backup <staged-dir>
+# Stage a patched copy of the backup (recommended).
+wag2i inject --backup <UDID-dir> --out-backup <staged-dir> --chat-storage ChatStorage.sqlite
 
-# Explicitly patch the real backup directory in place.
-wag2i inject --backup <UDID-dir> --chat-storage ChatStorage.sqlite --force
+# Preview: reports the fileID, creates no files.
+wag2i inject --backup <UDID-dir> --out-backup <staged-dir> --chat-storage ChatStorage.sqlite --dry-run
 
-# Preview: creates no files, touches nothing.
-wag2i inject --backup <UDID-dir> --chat-storage ChatStorage.sqlite --out-backup <staged-dir> --dry-run
+# Re-run into an existing --out-backup directory (deletes and re-stages it).
+wag2i inject --backup <UDID-dir> --out-backup <staged-dir> --chat-storage ChatStorage.sqlite --force
 ```
 
-When a `Files` row for `ChatStorage.sqlite` already exists in `Manifest.db`, its
-MBFile blob is preserved byte-for-byte; `fileID` is written as the raw 20-byte
-SHA-1 blob, exactly as iTunes stores it.
+Details:
+
+- `fileID` is written to `Manifest.db` as the raw 20-byte SHA-1 blob, exactly as
+  iTunes stores it.
+- When a `Files` row for `ChatStorage.sqlite` already exists, its MBFile blob is
+  preserved byte-for-byte; only the domain/relativePath/flags columns are
+  normalised.
+- If there is no existing `Files` row for the fileID, `wag2i inject` refuses
+  rather than synthesizing an empty MBFile blob.
 
 ## Workspace
 

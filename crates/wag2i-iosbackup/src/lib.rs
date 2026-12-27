@@ -1,7 +1,7 @@
 //! Windows Apple Devices / iTunes backup discovery and a safe staged
 //! `Manifest.db` patcher for ChatStorage.sqlite.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,32 +19,18 @@ pub enum BackupError {
     Io(#[from] std::io::Error),
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("Backup directory missing Manifest.db: {0}")]
+    #[error("Missing Manifest.db in {0}")]
     MissingManifest(PathBuf),
-    #[error("Output backup directory already exists: {0}")]
+    #[error("Destination exists (pass --force to overwrite): {0}")]
     DestinationExists(PathBuf),
-    #[error("refusing to modify the backup in place: pass --out-backup <dir> to stage a copy, or --force for in-place injection")]
-    StagingRequired,
-    #[error("--force cannot be combined with --out-backup: choose in-place or staged injection")]
-    ConflictingOptions,
-}
-
-#[derive(Debug, Clone)]
-pub struct InjectOutcome {
-    pub file_id: String,
-    pub staged_backup: PathBuf,
-    pub dry_run: bool,
+    #[error("Existing Files row for {0} not found in Manifest.db; refusing to synthesize an empty MBFile blob")]
+    MissingManifestRow(String),
 }
 
 pub fn default_windows_backup_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(appdata) = std::env::var("APPDATA") {
-        roots.push(
-            PathBuf::from(appdata)
-                .join("Apple Computer")
-                .join("MobileSync")
-                .join("Backup"),
-        );
+        roots.push(PathBuf::from(appdata).join("Apple Computer").join("MobileSync").join("Backup"));
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         roots.push(PathBuf::from(profile).join("Apple").join("MobileSync").join("Backup"));
@@ -60,278 +46,227 @@ pub fn compute_file_id(domain: &str, relative_path: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn file_id_bytes(file_id: &str) -> Vec<u8> {
-    hex::decode(file_id).expect("compute_file_id always returns valid lowercase hex")
-}
-
-/// Updates Manifest.db for (domain, relativePath). If a Files row already
-/// exists, its `file` (MBFile) blob is preserved byte-for-byte; only the flags
-/// column is normalised. fileID is stored as the raw 20-byte blob, as iTunes does.
-fn patch_manifest(
-    manifest_path: &Path,
-    file_id: &str,
-    domain: &str,
-    relative_path: &str,
-) -> Result<(), BackupError> {
-    let conn = Connection::open(manifest_path)?;
-    let id_blob = file_id_bytes(file_id);
-
-    let existing: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT file FROM Files WHERE fileID = ?1 AND domain = ?2 AND relativePath = ?3",
-            params![&id_blob, domain, relative_path],
-            |row| row.get(0),
-        )
-        .optional()?;
-
-    if existing.is_some() {
-        conn.execute(
-            "UPDATE Files SET flags = 1 WHERE fileID = ?1 AND domain = ?2 AND relativePath = ?3",
-            params![&id_blob, domain, relative_path],
-        )?;
-    } else {
-        conn.execute(
-            "INSERT INTO Files (fileID, domain, relativePath, flags, file)
-             VALUES (?1, ?2, ?3, 1, X'')",
-            params![&id_blob, domain, relative_path],
-        )?;
-    }
-    Ok(())
-}
-
-fn copy_dir(src: &Path, dst: &Path) -> Result<(), BackupError> {
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), BackupError> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if from.is_dir() {
-            copy_dir(&from, &to)?;
+        let ty = entry.file_type()?;
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
         } else {
-            fs::copy(&from, &to)?;
+            fs::copy(entry.path(), &target)?;
         }
     }
     Ok(())
 }
 
-/// Injects a converted ChatStorage.sqlite into an iPhone backup.
+/// Stages a full copy of `source_backup_dir` into `staged_backup_dir` (the
+/// source is never modified), writes the new ChatStorage.sqlite at its SHA-1
+/// fileID, and patches the staged Manifest.db.
 ///
-/// Safety rules:
-/// - Never mutates `backup_dir` in place by default: pass `out_backup` to stage
-///   a full copy of the backup tree and patch the copy, or `force = true` to
-///   inject in place explicitly.
-/// - `dry_run = true` copies nothing, creates no files and leaves Manifest.db untouched.
-pub fn inject_chat_storage(
-    backup_dir: &Path,
+/// `dry_run` only reports the fileID and touches nothing. `force` allows
+/// replacing an existing `staged_backup_dir`.
+pub fn stage_and_inject_chat_storage(
+    source_backup_dir: &Path,
+    staged_backup_dir: &Path,
     new_chat_storage: &Path,
-    out_backup: Option<&Path>,
-    force: bool,
     dry_run: bool,
-) -> Result<InjectOutcome, BackupError> {
-    if !backup_dir.join("Manifest.db").exists() {
-        return Err(BackupError::MissingManifest(backup_dir.to_path_buf()));
+    force: bool,
+) -> Result<String, BackupError> {
+    let src_manifest = source_backup_dir.join("Manifest.db");
+    if !src_manifest.exists() {
+        return Err(BackupError::MissingManifest(source_backup_dir.to_path_buf()));
     }
-    if force && out_backup.is_some() {
-        return Err(BackupError::ConflictingOptions);
-    }
-
-    let staged_backup: PathBuf = if force {
-        backup_dir.to_path_buf()
-    } else {
-        let out = out_backup.ok_or(BackupError::StagingRequired)?;
-        if out.exists() && !dry_run {
-            return Err(BackupError::DestinationExists(out.to_path_buf()));
-        }
-        if !dry_run {
-            copy_dir(backup_dir, out)?;
-        }
-        out.to_path_buf()
-    };
 
     let file_id = compute_file_id(WHATSAPP_DOMAIN, CHAT_STORAGE_REL_PATH);
-    let target_dir = staged_backup.join(&file_id[..2]);
-    let target_file = target_dir.join(&file_id);
-
-    if !dry_run {
-        fs::create_dir_all(&target_dir)?;
-        fs::copy(new_chat_storage, &target_file)?;
-        patch_manifest(
-            &staged_backup.join("Manifest.db"),
-            &file_id,
-            WHATSAPP_DOMAIN,
-            CHAT_STORAGE_REL_PATH,
-        )?;
+    if dry_run {
+        return Ok(file_id);
     }
 
-    Ok(InjectOutcome {
-        file_id,
-        staged_backup,
-        dry_run,
-    })
+    if staged_backup_dir.exists() {
+        if !force {
+            return Err(BackupError::DestinationExists(staged_backup_dir.to_path_buf()));
+        }
+        fs::remove_dir_all(staged_backup_dir)?;
+    }
+
+    copy_dir_recursive(source_backup_dir, staged_backup_dir)?;
+
+    let target_dir = staged_backup_dir.join(&file_id[..2]);
+    fs::create_dir_all(&target_dir)?;
+    let target_file = target_dir.join(&file_id);
+    fs::copy(new_chat_storage, &target_file)?;
+
+    // Manifest.db stores fileID as the raw 20-byte SHA-1 blob, as iTunes does.
+    let id_blob = hex::decode(&file_id).expect("compute_file_id returns valid hex");
+    let staged_manifest = staged_backup_dir.join("Manifest.db");
+    let conn = Connection::open(&staged_manifest)?;
+    let existing_blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT file FROM Files WHERE fileID = ?1",
+            params![&id_blob],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    let Some(blob) = existing_blob else {
+        return Err(BackupError::MissingManifestRow(file_id));
+    };
+
+    // Preserve the existing MBFile blob byte-for-byte; only normalise the row.
+    conn.execute(
+        "UPDATE Files SET domain = ?2, relativePath = ?3, flags = 1, file = ?4 WHERE fileID = ?1",
+        params![&id_blob, WHATSAPP_DOMAIN, CHAT_STORAGE_REL_PATH, blob],
+    )?;
+
+    Ok(file_id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
+    fn temp_dir(name: &str) -> PathBuf {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "wag2i-iosbackup-{label}-{}-{}",
-            std::process::id(),
-            n
-        ));
+        let dir = format!("wag2i_iosbackup_{name}_{}_{}", std::process::id(), n);
+        let dir = std::env::temp_dir().join(dir);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    const MBFILE_BLOB: &[u8] = b"MBFILE-PAYLOAD-MUST-SURVIVE";
-    const UNRELATED_BLOB: &[u8] = b"other-file-blob";
+    const FILE_ID: &str = "7c7fba66680ef796b916b067077cc246adacf01d";
 
-    fn write_chat_storage(dir: &Path) -> PathBuf {
-        let path = dir.join("ChatStorage.sqlite");
-        fs::write(&path, b"SQLite format 3\x00 mock chat storage").unwrap();
-        path
-    }
-
-    /// Mock backup with a seeded Files row (non-empty MBFile blob) plus an
-    /// unrelated row that must never be touched.
     fn mock_backup(dir: &Path) -> PathBuf {
         let backup = dir.join("backup");
         fs::create_dir_all(&backup).unwrap();
         let conn = Connection::open(backup.join("Manifest.db")).unwrap();
         conn.execute_batch(
-            "CREATE TABLE Files (fileID BLOB, domain TEXT, relativePath TEXT, flags INTEGER, file BLOB)",
+            "CREATE TABLE Files (fileID BLOB PRIMARY KEY, domain TEXT, relativePath TEXT,
+                                 flags INTEGER, file BLOB)",
         )
         .unwrap();
         conn.execute(
             "INSERT INTO Files (fileID, domain, relativePath, flags, file)
-             VALUES (?1, ?2, ?3, 1, ?4)",
-            params![
-                hex::decode(EXPECTED_CHAT_STORAGE_FILE_ID).unwrap(),
-                WHATSAPP_DOMAIN,
-                CHAT_STORAGE_REL_PATH,
-                MBFILE_BLOB.to_vec()
-            ],
+             VALUES (?1, ?2, ?3, 1, X'DEADBEEF')",
+            params![hex::decode(FILE_ID).unwrap(), WHATSAPP_DOMAIN, CHAT_STORAGE_REL_PATH],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO Files (fileID, domain, relativePath, flags, file)
-             VALUES (?1, 'SomeOtherDomain', 'Other/File', 1, ?2)",
-            params![
-                hex::decode("ffffffffffffffffffffffffffffffffffffffff").unwrap(),
-                UNRELATED_BLOB.to_vec()
-            ],
+             VALUES (?1, 'SomeOtherDomain', 'Other/File', 1, X'CAFEBABE')",
+            params![hex::decode("ffffffffffffffffffffffffffffffffffffffff").unwrap()],
         )
         .unwrap();
+        drop(conn);
         backup
     }
 
-    fn read_mbfile_blob(manifest: &Path) -> Vec<u8> {
-        let conn = Connection::open(manifest).unwrap();
-        conn.query_row(
-            "SELECT file FROM Files WHERE fileID = ?1",
-            params![hex::decode(EXPECTED_CHAT_STORAGE_FILE_ID).unwrap()],
-            |row| row.get(0),
-        )
-        .unwrap()
+    #[test]
+    fn file_id_and_staged_blob_preservation() {
+        let fid = compute_file_id(WHATSAPP_DOMAIN, CHAT_STORAGE_REL_PATH);
+        assert_eq!(fid, FILE_ID);
+
+        let src = temp_dir("src");
+        let dst = temp_dir("dst");
+        let backup = mock_backup(&src);
+        let manifest_before = fs::read(backup.join("Manifest.db")).unwrap();
+
+        let new_db = src.join("ChatStorage.sqlite");
+        fs::write(&new_db, b"new-sqlite-payload").unwrap();
+
+        // Dry run reports the fileID and stages nothing.
+        assert_eq!(
+            stage_and_inject_chat_storage(&backup, &dst, &new_db, true, false).unwrap(),
+            fid
+        );
+        assert!(!dst.exists());
+
+        stage_and_inject_chat_storage(&backup, &dst, &new_db, false, false).unwrap();
+        assert_eq!(
+            fs::read(dst.join(&fid[..2]).join(&fid)).unwrap(),
+            b"new-sqlite-payload"
+        );
+        assert!(dst.join("Manifest.db").exists());
+        // The source backup was not modified.
+        assert_eq!(fs::read(backup.join("Manifest.db")).unwrap(), manifest_before);
+        assert!(!backup.join("7c").exists());
+
+        // The seeded MBFile blob survived byte-for-byte, and the unrelated row too.
+        let dst_conn = Connection::open(dst.join("Manifest.db")).unwrap();
+        let blob: Vec<u8> = dst_conn
+            .query_row(
+                "SELECT file FROM Files WHERE fileID = ?1",
+                params![hex::decode(fid).unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(blob, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        let other: Vec<u8> = dst_conn
+            .query_row(
+                "SELECT file FROM Files WHERE domain = 'SomeOtherDomain'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(other, vec![0xCA, 0xFE, 0xBA, 0xBE]);
+
+        drop(dst_conn);
+        let _ = fs::remove_dir_all(src);
+        let _ = fs::remove_dir_all(dst);
     }
 
     #[test]
-    fn file_id_matches_known_chat_storage_id() {
-        assert_eq!(EXPECTED_CHAT_STORAGE_FILE_ID, "7c7fba66680ef796b916b067077cc246adacf01d");
+    fn refuses_injection_without_existing_manifest_row() {
+        let dir = temp_dir("norow");
+        let backup = dir.join("backup");
+        fs::create_dir_all(&backup).unwrap();
+        let conn = Connection::open(backup.join("Manifest.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE Files (fileID BLOB, domain TEXT, relativePath TEXT,
+                                 flags INTEGER, file BLOB)",
+        )
+        .unwrap();
+        drop(conn);
+
+        let new_db = dir.join("db.sqlite");
+        fs::write(&new_db, b"x").unwrap();
+        let out = dir.join("out");
+        let err = stage_and_inject_chat_storage(&backup, &out, &new_db, false, false).unwrap_err();
+        assert!(matches!(err, BackupError::MissingManifestRow(_)));
+    }
+
+    #[test]
+    fn destination_exists_requires_force_and_force_replaces() {
+        let dir = temp_dir("force");
+        let backup = mock_backup(&dir);
+        let new_db = dir.join("db.sqlite");
+        fs::write(&new_db, b"payload").unwrap();
+
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("stale.txt"), b"stale").unwrap();
+
+        let err = stage_and_inject_chat_storage(&backup, &out, &new_db, false, false).unwrap_err();
+        assert!(matches!(err, BackupError::DestinationExists(_)));
+
+        stage_and_inject_chat_storage(&backup, &out, &new_db, false, true).unwrap();
+        assert!(!out.join("stale.txt").exists(), "stale content must be gone");
+        assert!(out.join("Manifest.db").exists());
         assert_eq!(
-            compute_file_id(WHATSAPP_DOMAIN, CHAT_STORAGE_REL_PATH),
-            EXPECTED_CHAT_STORAGE_FILE_ID
+            fs::read(out.join("7c").join(FILE_ID)).unwrap(),
+            b"payload"
         );
     }
 
     #[test]
-    fn staged_injection_copies_tree_and_preserves_mbfile_blob() {
-        let dir = unique_temp_dir("staged");
-        let backup = mock_backup(&dir);
-        let manifest_before = fs::read(backup.join("Manifest.db")).unwrap();
-        let db = write_chat_storage(&dir);
-        let out = dir.join("out");
-
-        let outcome = inject_chat_storage(&backup, &db, Some(&out), false, false).unwrap();
-        assert_eq!(outcome.file_id, EXPECTED_CHAT_STORAGE_FILE_ID);
-        assert_eq!(outcome.staged_backup, out);
-        assert!(!outcome.dry_run);
-
-        // New DB landed at <out>/<2-char prefix>/<fileID>, byte-for-byte.
-        let injected = out.join("7c").join(EXPECTED_CHAT_STORAGE_FILE_ID);
-        assert_eq!(fs::read(&injected).unwrap(), fs::read(&db).unwrap());
-        // The whole backup tree was staged.
-        assert!(out.join("Manifest.db").exists());
-        // The source backup was not touched.
-        assert_eq!(fs::read(backup.join("Manifest.db")).unwrap(), manifest_before);
-        assert!(!backup.join("7c").exists());
-        // The seeded MBFile blob survived byte-for-byte, and the unrelated row too.
-        assert_eq!(read_mbfile_blob(&out.join("Manifest.db")), MBFILE_BLOB);
-        let conn = Connection::open(out.join("Manifest.db")).unwrap();
-        let unrelated: Vec<u8> = conn
-            .query_row(
-                "SELECT file FROM Files WHERE domain = 'SomeOtherDomain'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(unrelated, UNRELATED_BLOB);
-    }
-
-    #[test]
-    fn force_injection_modifies_in_place_and_preserves_mbfile_blob() {
-        let dir = unique_temp_dir("force");
-        let backup = mock_backup(&dir);
-        let db = write_chat_storage(&dir);
-
-        let outcome = inject_chat_storage(&backup, &db, None, true, false).unwrap();
-        assert!(!outcome.dry_run);
-
-        let injected = backup.join("7c").join(EXPECTED_CHAT_STORAGE_FILE_ID);
-        assert_eq!(fs::read(&injected).unwrap(), fs::read(&db).unwrap());
-        assert_eq!(read_mbfile_blob(&backup.join("Manifest.db")), MBFILE_BLOB);
-    }
-
-    #[test]
-    fn dry_run_creates_no_files_and_leaves_manifest_untouched() {
-        let dir = unique_temp_dir("dryrun");
-        let backup = mock_backup(&dir);
-        let manifest_before = fs::read(backup.join("Manifest.db")).unwrap();
-        let db = write_chat_storage(&dir);
-        let out = dir.join("out");
-
-        let outcome = inject_chat_storage(&backup, &db, Some(&out), false, true).unwrap();
-        assert!(outcome.dry_run);
-        assert!(!out.exists(), "dry run must not stage a copy");
-        assert!(!backup.join("7c").exists());
-        assert!(!dir.join("out").exists());
-        assert_eq!(fs::read(backup.join("Manifest.db")).unwrap(), manifest_before);
-    }
-
-    #[test]
     fn missing_manifest_db_is_reported() {
-        let dir = unique_temp_dir("nomanifest");
+        let dir = temp_dir("nomanifest");
         let backup = dir.join("backup");
         fs::create_dir_all(&backup).unwrap();
-        let db = write_chat_storage(&dir);
-        let err = inject_chat_storage(&backup, &db, None, true, false).unwrap_err();
+        let out = dir.join("out");
+        let err = stage_and_inject_chat_storage(&backup, &out, &backup, false, true).unwrap_err();
         assert!(matches!(err, BackupError::MissingManifest(_)));
-    }
-
-    #[test]
-    fn refuses_in_place_injection_without_force() {
-        let dir = unique_temp_dir("refuse");
-        let backup = mock_backup(&dir);
-        let db = write_chat_storage(&dir);
-
-        let err = inject_chat_storage(&backup, &db, None, false, false).unwrap_err();
-        assert!(matches!(err, BackupError::StagingRequired));
-
-        let err = inject_chat_storage(&backup, &db, Some(&dir.join("out")), true, false)
-            .unwrap_err();
-        assert!(matches!(err, BackupError::ConflictingOptions));
     }
 }
