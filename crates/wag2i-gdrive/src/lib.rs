@@ -1,6 +1,7 @@
 use md5::{Digest, Md5};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -33,6 +34,7 @@ pub struct PullConfig {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DriveBackupEntry {
+    pub id: String,
     pub name: String,
     pub size_bytes: u64,
     pub md5_hex: String,
@@ -136,6 +138,104 @@ pub fn pull_backup_with_transport<T: DriveTransport>(
     })
 }
 
+pub const DEFAULT_DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
+
+/// Real Google Drive v3 transport: lists and downloads files from the
+/// `appDataFolder` space using a Bearer access token. `base_url` is
+/// configurable so tests can point it at a local HTTP server.
+#[derive(Debug, Clone)]
+pub struct HttpDriveTransport {
+    pub base_url: String,
+    pub agent: ureq::Agent,
+}
+
+impl Default for HttpDriveTransport {
+    fn default() -> Self {
+        Self::new(DEFAULT_DRIVE_API_BASE)
+    }
+}
+
+impl HttpDriveTransport {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            agent: ureq::AgentBuilder::new().build(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DriveListResponse {
+    #[serde(default)]
+    files: Vec<DriveFileItem>,
+}
+
+#[derive(Deserialize)]
+struct DriveFileItem {
+    id: String,
+    name: String,
+    #[serde(default)]
+    size: Option<String>,
+    #[serde(rename = "md5Checksum", default)]
+    md5_checksum: Option<String>,
+}
+
+impl DriveTransport for HttpDriveTransport {
+    fn list_entries(&self, token: &str) -> Result<Vec<DriveBackupEntry>, GDriveError> {
+        let url = format!(
+            "{}/files?spaces=appDataFolder&fields=files(id,name,size,md5Checksum)&pageSize=1000",
+            self.base_url
+        );
+        let resp = self
+            .agent
+            .get(&url)
+            .set("Authorization", &format!("Bearer {token}"))
+            .call()
+            .map_err(|e| GDriveError::Transport(format!("list_entries HTTP error: {e}")))?;
+
+        let body: DriveListResponse = resp
+            .into_json()
+            .map_err(|e| GDriveError::Transport(format!("invalid Drive list JSON: {e}")))?;
+
+        let mut entries = Vec::new();
+        for f in body.files {
+            let Some(md5_hex) = f.md5_checksum.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let size_bytes = f
+                .size
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            entries.push(DriveBackupEntry {
+                id: f.id,
+                name: f.name,
+                size_bytes,
+                md5_hex,
+            });
+        }
+        Ok(entries)
+    }
+
+    fn download_entry(
+        &self,
+        token: &str,
+        entry: &DriveBackupEntry,
+    ) -> Result<Vec<u8>, GDriveError> {
+        let url = format!("{}/files/{}?alt=media", self.base_url, entry.id);
+        let resp = self
+            .agent
+            .get(&url)
+            .set("Authorization", &format!("Bearer {token}"))
+            .call()
+            .map_err(|e| GDriveError::Transport(format!("download HTTP error: {e}")))?;
+
+        let mut buf = Vec::new();
+        resp.into_reader().read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +253,7 @@ mod tests {
                 .files
                 .iter()
                 .map(|(name, bytes)| DriveBackupEntry {
+                    id: name.clone(),
                     name: name.clone(),
                     size_bytes: bytes.len() as u64,
                     md5_hex: md5_hex(bytes),
@@ -276,5 +377,78 @@ mod tests {
 
         let _ = fs::remove_dir_all(out_dir);
         let _ = fs::remove_dir_all(bad_dir);
+    }
+
+    #[test]
+    fn http_transport_lists_and_downloads_over_local_server() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let payload = b"crypt15-http-payload".to_vec();
+        let expected_md5 = md5_hex(&payload);
+        let list_json = format!(
+            r#"{{"files":[{{"id":"file123","name":"msgstore.db.crypt15","size":"{}","md5Checksum":"{}"}}]}}"#,
+            payload.len(),
+            expected_md5
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_payload = payload.clone();
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                }
+                if req_line.starts_with("GET /files/file123") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        server_payload.len()
+                    );
+                    stream.write_all(header.as_bytes()).unwrap();
+                    stream.write_all(&server_payload).unwrap();
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        list_json.len()
+                    );
+                    stream.write_all(header.as_bytes()).unwrap();
+                    stream.write_all(list_json.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let env_key = "WAG2I_TEST_HTTP_TOKEN";
+        std::env::set_var(env_key, "test-bearer-token");
+        let out_dir = temp_dir("http_e2e");
+
+        let transport = HttpDriveTransport::new(format!("http://{addr}"));
+        let report = pull_backup_with_transport(
+            &PullConfig {
+                token_env: env_key.into(),
+                out_dir: out_dir.clone(),
+                dry_run: false,
+            },
+            &transport,
+        )
+        .unwrap();
+
+        handle.join().unwrap();
+        assert_eq!(report.downloaded, 1);
+        assert_eq!(
+            fs::read(out_dir.join("msgstore.db.crypt15")).unwrap(),
+            payload
+        );
+        let _ = fs::remove_dir_all(out_dir);
     }
 }

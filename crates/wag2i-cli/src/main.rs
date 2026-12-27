@@ -121,21 +121,14 @@ fn main() -> Result<()> {
                     "`wag2i pull` is experimental. Re-run with `--experimental` or use local `--input msgstore.db.crypt15` with `wag2i decrypt`."
                 );
             }
-            let _cfg = wag2i_gdrive::PullConfig {
-                token_env: token_env.clone(),
+            let cfg = wag2i_gdrive::PullConfig {
+                token_env,
                 out_dir,
                 dry_run,
             };
-            if std::env::var(&token_env)
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .is_none()
-            {
-                return Err(wag2i_gdrive::GDriveError::MissingAuthToken(token_env).into());
-            }
-            anyhow::bail!(
-                "Live gpsoauth HTTP transport is scheduled for v0.3.1; use local `wag2i decrypt --input msgstore.db.crypt15` for now."
-            );
+            let transport = wag2i_gdrive::HttpDriveTransport::default();
+            let report = wag2i_gdrive::pull_backup_with_transport(&cfg, &transport)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Inject {
             backup,

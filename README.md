@@ -69,15 +69,17 @@ Details:
 ### Google Drive pull (experimental)
 
 ```powershell
-wag2i pull --experimental --out-dir <out-dir> --dry-run   # list remote entries
+wag2i pull --experimental --out-dir <out-dir>            # download backup files over HTTPS
+wag2i pull --experimental --out-dir <out-dir> --dry-run  # list remote entries only
 ```
 
-- Auth token is read from the `WAG2I_GDRIVE_TOKEN` environment variable
-  (override with `--token-env`).
-- The `DriveTransport` trait + MD5 verification, resume-skip and dry-run
-  reporting are implemented; the live gpsoauth HTTP transport lands in v0.3.1.
-  Until then, `wag2i pull --experimental` errors with guidance to use a local
-  `msgstore.db.crypt15` + `wag2i decrypt`.
+- The auth token is read from the `WAG2I_GDRIVE_TOKEN` environment variable
+  (override with `--token-env`) and sent as a Bearer access token to the
+  Google Drive v3 API in the `appDataFolder` space. Any valid Drive access
+  token for the account holding the Android backup works today; gpsoauth
+  token minting is the next step.
+- Downloads are verified by MD5, already-verified files are skipped (resume),
+  and mismatches fail fast with the offending filename.
 
 ## Workspace
 
