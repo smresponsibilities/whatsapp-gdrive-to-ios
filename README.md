@@ -99,6 +99,32 @@ Every GitHub Release (v0.4.0+) also carries stamped Scoop and WinGet manifests
 and SHA-256. Add this repository as a Scoop bucket to install with
 `scoop install wag2i`, or submit the WinGet manifest to microsoft/winget-pkgs.
 
+### CoreData template merge (v0.5.0+)
+
+Real iOS WhatsApp databases carry Apple CoreData metadata (`Z_METADATA`,
+`Z_MODELCACHE`, `Z_PRIMARYKEY`) that a bare schema lacks. To merge into a copy
+of the iPhone's real `ChatStorage.sqlite` instead of creating a fresh one:
+
+```powershell
+wag2i convert --input msgstore.db --template "$env:APPDATA\Apple Computer\MobileSync\Backup\<UDID>\7c\7c7fba...f01d" --output ChatStorage.sqlite
+```
+
+The template is copied first, migrated rows are appended, and
+`Z_PRIMARYKEY.Z_MAX`, `Z_ENT`/`Z_OPT` and the chat summary counters
+(`ZMESSAGECOUNTER`, `ZLASTMESSAGEDATE`, `ZLASTMESSAGE`) are finalized
+automatically.
+
+### Real-device verification (v1.0.0 gate)
+
+`scripts/verify-windows.ps1` runs the full pipeline against a real `.crypt15`
+backup and a real unencrypted iPhone backup — strictly in a staging folder, the
+original backup is never touched:
+
+```powershell
+.\scripts\verify-windows.ps1 -Wag2iExe .\wag2i.exe -Crypt15Path msgstore.db.crypt15 -HexKey64 <64_HEX_KEY> -IosBackupDir "$env:APPDATA\Apple Computer\MobileSync\Backup\<UDID>"
+# add -Business for WhatsApp Business backups
+```
+
 ## Workspace
 
 - `crates/wag2i-crypto` — crypt15 key derivation, AES-256-GCM, gunzip

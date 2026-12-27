@@ -36,6 +36,10 @@ enum Commands {
         input: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        /// Optional existing iOS ChatStorage.sqlite to merge into, preserving
+        /// CoreData metadata (Z_METADATA, Z_PRIMARYKEY, Z_ENT/Z_OPT).
+        #[arg(long)]
+        template: Option<PathBuf>,
         /// Report counts only; never creates or modifies the output file.
         #[arg(long)]
         dry_run: bool,
@@ -115,11 +119,17 @@ fn main() -> Result<()> {
         }
         Commands::Convert {
             input,
+            template,
             output,
             dry_run,
         } => {
-            let report = wag2i_schema::convert_msgstore_to_ios(&input, &output, dry_run)
-                .with_context(|| format!("cannot convert {}", input.display()))?;
+            let report = wag2i_schema::convert_msgstore_with_template(
+                &input,
+                template.as_deref(),
+                &output,
+                dry_run,
+            )
+            .with_context(|| format!("cannot convert {}", input.display()))?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Pull {

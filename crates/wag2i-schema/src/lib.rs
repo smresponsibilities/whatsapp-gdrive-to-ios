@@ -121,6 +121,133 @@ pub fn load_reactions(src: &Connection) -> Result<HashMap<String, String>, Schem
     Ok(out)
 }
 
+fn read_primary_key_state(
+    conn: &Connection,
+    entity_name: &str,
+    table: &str,
+) -> Result<(i64, i64), SchemaError> {
+    if has_table(conn, "Z_PRIMARYKEY")? {
+        if let Ok((ent, max_pk)) = conn.query_row(
+            "SELECT COALESCE(Z_ENT, 0), COALESCE(Z_MAX, 0) FROM Z_PRIMARYKEY WHERE Z_NAME = ?1",
+            params![entity_name],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        ) {
+            return Ok((ent, max_pk));
+        }
+    }
+    let fallback_max: i64 = conn
+        .query_row(
+            &format!("SELECT COALESCE(MAX(Z_PK), 0) FROM {table}"),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    Ok((0, fallback_max))
+}
+
+fn update_primary_key_max(
+    conn: &Connection,
+    entity_name: &str,
+    new_max: i64,
+) -> Result<(), SchemaError> {
+    if has_table(conn, "Z_PRIMARYKEY")? {
+        conn.execute(
+            "UPDATE Z_PRIMARYKEY SET Z_MAX = ?1 WHERE Z_NAME = ?2 AND COALESCE(Z_MAX, 0) < ?1",
+            params![new_max, entity_name],
+        )?;
+    }
+    Ok(())
+}
+
+/// Syncs `Z_PRIMARYKEY.Z_MAX`, `Z_ENT`/`Z_OPT`, and chat summary counters
+/// (`ZMESSAGECOUNTER`, `ZLASTMESSAGEDATE`, `ZLASTMESSAGE`) after conversion
+/// into an existing iOS CoreData template.
+pub fn finalize_coredata_metadata(dst: &Connection) -> Result<(), SchemaError> {
+    let has_last_msg = has_column(dst, "ZWACHATSESSION", "ZLASTMESSAGE")?;
+    let has_msg_counter = has_column(dst, "ZWACHATSESSION", "ZMESSAGECOUNTER")?;
+    let has_last_date = has_column(dst, "ZWACHATSESSION", "ZLASTMESSAGEDATE")?;
+
+    if has_msg_counter {
+        dst.execute(
+            "UPDATE ZWACHATSESSION SET ZMESSAGECOUNTER = (
+                SELECT COUNT(*) FROM ZWAMESSAGE m WHERE m.ZCHATSESSION = ZWACHATSESSION.Z_PK
+            )",
+            [],
+        )?;
+    }
+    if has_last_date {
+        dst.execute(
+            "UPDATE ZWACHATSESSION SET ZLASTMESSAGEDATE = COALESCE((
+                SELECT MAX(m.ZMESSAGEDATE) FROM ZWAMESSAGE m WHERE m.ZCHATSESSION = ZWACHATSESSION.Z_PK
+            ), ZLASTMESSAGEDATE)",
+            [],
+        )?;
+    }
+    if has_last_msg {
+        dst.execute(
+            "UPDATE ZWACHATSESSION SET ZLASTMESSAGE = (
+                SELECT MAX(m.Z_PK) FROM ZWAMESSAGE m WHERE m.ZCHATSESSION = ZWACHATSESSION.Z_PK
+            )",
+            [],
+        )?;
+    }
+
+    for (entity, table) in [
+        ("WAChatSession", "ZWACHATSESSION"),
+        ("WAMessage", "ZWAMESSAGE"),
+        ("WAMediaItem", "ZWAMEDIAITEM"),
+    ] {
+        let (ent, _) = read_primary_key_state(dst, entity, table)?;
+        if ent > 0 && has_column(dst, table, "Z_ENT")? {
+            dst.execute(
+                &format!("UPDATE {table} SET Z_ENT = ?1 WHERE Z_ENT IS NULL OR Z_ENT = 0"),
+                params![ent],
+            )?;
+        }
+        if has_column(dst, table, "Z_OPT")? {
+            dst.execute(
+                &format!("UPDATE {table} SET Z_OPT = 1 WHERE Z_OPT IS NULL OR Z_OPT = 0"),
+                [],
+            )?;
+        }
+        let max_pk: i64 = dst
+            .query_row(
+                &format!("SELECT COALESCE(MAX(Z_PK), 0) FROM {table}"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        update_primary_key_max(dst, entity, max_pk)?;
+    }
+
+    Ok(())
+}
+
+/// Converts `android_db_path` into a copy of `template_ios_db` (if provided) so
+/// CoreData metadata tables (`Z_METADATA`, `Z_MODELCACHE`, `Z_PRIMARYKEY`) are
+/// preserved intact. Without a template this behaves exactly like
+/// `convert_msgstore_to_ios`.
+pub fn convert_msgstore_with_template(
+    android_db_path: &Path,
+    template_ios_db: Option<&Path>,
+    ios_db_path: &Path,
+    dry_run: bool,
+) -> Result<ConversionReport, SchemaError> {
+    if !dry_run {
+        if let Some(tpl) = template_ios_db {
+            std::fs::copy(tpl, ios_db_path).map_err(|e| {
+                SchemaError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+            })?;
+        }
+    }
+    let report = convert_msgstore_to_ios(android_db_path, ios_db_path, dry_run)?;
+    if !dry_run {
+        let dst = Connection::open(ios_db_path)?;
+        finalize_coredata_metadata(&dst)?;
+    }
+    Ok(report)
+}
+
 pub fn init_ios_schema(conn: &Connection) -> Result<(), SchemaError> {
     conn.execute_batch(
         "
@@ -621,5 +748,66 @@ mod tests {
         let nonexistent = temp_path("missing");
         let err = convert_msgstore_to_ios(&nonexistent, &nonexistent, true).unwrap_err();
         assert!(matches!(err, SchemaError::MissingSource(_)));
+    }
+
+    #[test]
+    fn template_merge_preserves_and_bumps_coredata_primary_keys() {
+        let src_path = temp_path("cd_src");
+        let tpl_path = temp_path("cd_tpl");
+        let out_path = temp_path("cd_out");
+
+        let src = Connection::open(&src_path).unwrap();
+        src.execute_batch(
+            "CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT);
+             CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, archived INTEGER);
+             CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, from_me INTEGER, key_id TEXT, timestamp INTEGER, text_data TEXT, message_type INTEGER);
+             INSERT INTO jid VALUES (1, '15550001111@s.whatsapp.net');
+             INSERT INTO chat VALUES (10, 1, 'Alice', 0);
+             INSERT INTO message VALUES (1, 10, 0, 'K1', 1700000000000, 'hello', 0);",
+        )
+        .unwrap();
+        drop(src);
+
+        let tpl = Connection::open(&tpl_path).unwrap();
+        tpl.execute_batch(
+            "CREATE TABLE Z_PRIMARYKEY (Z_ENT INTEGER PRIMARY KEY, Z_NAME VARCHAR, Z_SUPER INTEGER, Z_MAX INTEGER);
+             INSERT INTO Z_PRIMARYKEY VALUES (1, 'WAChatSession', 0, 5), (2, 'WAMessage', 0, 20), (3, 'WAMediaItem', 0, 0);
+             CREATE TABLE ZWACHATSESSION (Z_PK INTEGER PRIMARY KEY AUTOINCREMENT, Z_ENT INTEGER, Z_OPT INTEGER, ZCONTACTJID TEXT UNIQUE, ZPARTNERNAME TEXT, ZARCHIVED INTEGER DEFAULT 0, ZMESSAGECOUNTER INTEGER DEFAULT 0, ZLASTMESSAGEDATE REAL DEFAULT 0, ZLASTMESSAGE INTEGER);
+             CREATE TABLE ZWAMESSAGE (Z_PK INTEGER PRIMARY KEY AUTOINCREMENT, Z_ENT INTEGER, Z_OPT INTEGER, ZCHATSESSION INTEGER, ZFROMJID TEXT, ZISFROMME INTEGER, ZTEXT TEXT, ZMESSAGEDATE REAL, ZSTANZAID TEXT, ZMESSAGETYPE INTEGER DEFAULT 0, ZSORT INTEGER DEFAULT 0, ZMEDIAITEM INTEGER, ZPARENTMESSAGE INTEGER, ZREACTIONTEXT TEXT);
+             CREATE TABLE ZWAMEDIAITEM (Z_PK INTEGER PRIMARY KEY AUTOINCREMENT, Z_ENT INTEGER, Z_OPT INTEGER, ZMEDIALOCALPATH TEXT, ZTITLE TEXT, ZFILESIZE INTEGER DEFAULT 0);",
+        )
+        .unwrap();
+        drop(tpl);
+
+        let report = convert_msgstore_with_template(&src_path, Some(&tpl_path), &out_path, false).unwrap();
+        assert_eq!(report.chats_migrated, 1);
+        assert_eq!(report.messages_migrated, 1);
+
+        let out = Connection::open(&out_path).unwrap();
+        let ent: i64 = out
+            .query_row("SELECT Z_ENT FROM ZWAMESSAGE LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let cnt: i64 = out
+            .query_row(
+                "SELECT ZMESSAGECOUNTER FROM ZWACHATSESSION LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let last_msg: i64 = out
+            .query_row(
+                "SELECT ZLASTMESSAGE FROM ZWACHATSESSION LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ent, 2);
+        assert_eq!(cnt, 1);
+        assert!(last_msg >= 1);
+
+        drop(out);
+        let _ = std::fs::remove_file(src_path);
+        let _ = std::fs::remove_file(tpl_path);
+        let _ = std::fs::remove_file(out_path);
     }
 }
