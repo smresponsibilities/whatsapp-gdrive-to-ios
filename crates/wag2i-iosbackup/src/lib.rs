@@ -16,8 +16,7 @@ pub const CHAT_STORAGE_REL_PATH: &str = "ChatStorage.sqlite";
 /// The SHA-1 fileID iTunes assigns to ChatStorage.sqlite in WhatsApp's domain.
 pub const EXPECTED_CHAT_STORAGE_FILE_ID: &str = "7c7fba66680ef796b916b067077cc246adacf01d";
 
-pub const WHATSAPP_BUSINESS_DOMAIN: &str =
-    "AppDomainGroup-group.net.whatsapp.WhatsAppSMB.shared";
+pub const WHATSAPP_BUSINESS_DOMAIN: &str = "AppDomainGroup-group.net.whatsapp.WhatsAppSMB.shared";
 
 /// Which WhatsApp app a backup belongs to: the standard app or WhatsApp
 /// Business (whose shared container uses a different domain).
@@ -292,7 +291,11 @@ pub struct MediaItem {
 /// registers it in Manifest.db. Existing rows keep their MBFile blob; new rows
 /// get a synthesized `bplist00` MBFile blob. `dry_run` reports the count and
 /// touches nothing.
-pub fn stage_media(backup_dir: &Path, items: &[MediaItem], dry_run: bool) -> Result<usize, BackupError> {
+pub fn stage_media(
+    backup_dir: &Path,
+    items: &[MediaItem],
+    dry_run: bool,
+) -> Result<usize, BackupError> {
     stage_media_for_app(backup_dir, items, dry_run, WhatsAppApp::Standard)
 }
 

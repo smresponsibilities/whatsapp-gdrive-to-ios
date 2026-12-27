@@ -70,9 +70,7 @@ pub fn load_lid_map(src: &Connection) -> Result<HashMap<String, String>, SchemaE
          JOIN jid lid ON m.lid_row_id = lid._id
          JOIN jid phone ON m.jid_row_id = phone._id",
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     for row in rows {
         let (lid, phone) = row?;
         map.insert(lid, phone);
@@ -93,9 +91,7 @@ pub fn load_reply_links(src: &Connection) -> Result<HashMap<String, String>, Sch
          JOIN message m ON q.message_row_id = m._id
          WHERE m.key_id IS NOT NULL AND q.key_id IS NOT NULL",
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     for row in rows {
         let (child_id, parent_id) = row?;
         links.insert(child_id, parent_id);
@@ -117,9 +113,7 @@ pub fn load_reactions(src: &Connection) -> Result<HashMap<String, String>, Schem
          JOIN message m ON a.parent_message_row_id = m._id
          WHERE m.key_id IS NOT NULL AND r.reaction IS NOT NULL AND r.reaction != ''",
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     for row in rows {
         let (msg_key, emoji) = row?;
         out.insert(msg_key, emoji);
@@ -251,9 +245,7 @@ pub fn convert_msgstore_to_ios(
              WHERE mm.file_path IS NOT NULL"
         ))?;
         media_rows = media_stmt
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
     }
 
@@ -323,7 +315,11 @@ pub fn convert_msgstore_to_ios(
         // path "Message/Media/<basename>" that inject stages files at.
         let mut used_names = HashMap::<String, i64>::new();
         for (key_id, file_path, file_size) in &media_rows {
-            let base = file_path.rsplit(['/', '\\']).next().unwrap_or(file_path).to_string();
+            let base = file_path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(file_path)
+                .to_string();
             let n = used_names.entry(base.clone()).or_insert(0);
             *n += 1;
             let rel = if *n == 1 {
@@ -486,11 +482,7 @@ mod tests {
             .unwrap();
         assert_eq!(media_count, 1);
         let local: String = ios
-            .query_row(
-                "SELECT ZMEDIALOCALPATH FROM ZWAMEDIAITEM",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT ZMEDIALOCALPATH FROM ZWAMEDIAITEM", [], |r| r.get(0))
             .unwrap();
         assert_eq!(local, "Message/Media/IMG-1001.jpg");
         let size: i64 = ios
