@@ -141,11 +141,17 @@ pub fn stage_and_inject_chat_storage(
 mod tests {
     use super::*;
 
-    fn temp_dir(name: &str) -> PathBuf {
+    /// Returns a unique temp path WITHOUT creating it: dry-run assertions rely
+    /// on the destination not existing yet.
+    fn temp_path(name: &str) -> PathBuf {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = format!("wag2i_iosbackup_{name}_{}_{}", std::process::id(), n);
-        let dir = std::env::temp_dir().join(dir);
+        std::env::temp_dir().join(dir)
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = temp_path(name);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -187,7 +193,7 @@ mod tests {
         assert_eq!(fid, FILE_ID);
 
         let src = temp_dir("src");
-        let dst = temp_dir("dst");
+        let dst = temp_path("dst");
         let backup = mock_backup(&src);
         let manifest_before = fs::read(backup.join("Manifest.db")).unwrap();
 
