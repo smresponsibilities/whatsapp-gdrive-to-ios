@@ -933,9 +933,21 @@ mod tests {
                         Some(new.len() as i64)
                     );
                     saw_size = true;
-                    if let Some(plist::Value::Data(digest)) = d.get("Digest") {
-                        assert_eq!(*digest, sha1_bytes(&new));
-                        saw_digest = true;
+                    // Digest may be inline Data or a Uid reference into $objects.
+                    match d.get("Digest") {
+                        Some(plist::Value::Data(digest)) => {
+                            assert_eq!(*digest, sha1_bytes(&new));
+                            saw_digest = true;
+                        }
+                        Some(plist::Value::Uid(uid)) => {
+                            if let Some(plist::Value::Data(digest)) =
+                                objects.get(uid.get() as usize)
+                            {
+                                assert_eq!(*digest, sha1_bytes(&new));
+                                saw_digest = true;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
