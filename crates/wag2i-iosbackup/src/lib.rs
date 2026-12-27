@@ -16,6 +16,27 @@ pub const CHAT_STORAGE_REL_PATH: &str = "ChatStorage.sqlite";
 /// The SHA-1 fileID iTunes assigns to ChatStorage.sqlite in WhatsApp's domain.
 pub const EXPECTED_CHAT_STORAGE_FILE_ID: &str = "7c7fba66680ef796b916b067077cc246adacf01d";
 
+pub const WHATSAPP_BUSINESS_DOMAIN: &str =
+    "AppDomainGroup-group.net.whatsapp.WhatsAppSMB.shared";
+
+/// Which WhatsApp app a backup belongs to: the standard app or WhatsApp
+/// Business (whose shared container uses a different domain).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WhatsAppApp {
+    #[default]
+    Standard,
+    Business,
+}
+
+impl WhatsAppApp {
+    pub fn domain(self) -> &'static str {
+        match self {
+            Self::Standard => WHATSAPP_DOMAIN,
+            Self::Business => WHATSAPP_BUSINESS_DOMAIN,
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum BackupError {
     #[error("I/O error: {0}")]
@@ -198,6 +219,27 @@ pub fn stage_and_inject_chat_storage(
     dry_run: bool,
     force: bool,
 ) -> Result<String, BackupError> {
+    stage_and_inject_chat_storage_for_app(
+        source_backup_dir,
+        staged_backup_dir,
+        new_chat_storage,
+        dry_run,
+        force,
+        WhatsAppApp::Standard,
+    )
+}
+
+/// `stage_and_inject_chat_storage` targeting a WhatsApp app's domain:
+/// `WhatsAppApp::Business` writes ChatStorage under
+/// `AppDomainGroup-group.net.whatsapp.WhatsAppSMB.shared`.
+pub fn stage_and_inject_chat_storage_for_app(
+    source_backup_dir: &Path,
+    staged_backup_dir: &Path,
+    new_chat_storage: &Path,
+    dry_run: bool,
+    force: bool,
+    app: WhatsAppApp,
+) -> Result<String, BackupError> {
     let src_manifest = source_backup_dir.join("Manifest.db");
     if !src_manifest.exists() {
         return Err(BackupError::MissingManifest(
@@ -205,7 +247,7 @@ pub fn stage_and_inject_chat_storage(
         ));
     }
 
-    let file_id = compute_file_id(WHATSAPP_DOMAIN, CHAT_STORAGE_REL_PATH);
+    let file_id = compute_file_id(app.domain(), CHAT_STORAGE_REL_PATH);
     if dry_run {
         return Ok(file_id);
     }
@@ -229,7 +271,7 @@ pub fn stage_and_inject_chat_storage(
     upsert_files_row(
         &staged_backup_dir.join("Manifest.db"),
         &file_id,
-        WHATSAPP_DOMAIN,
+        app.domain(),
         CHAT_STORAGE_REL_PATH,
         false,
         None,
@@ -250,10 +292,16 @@ pub struct MediaItem {
 /// registers it in Manifest.db. Existing rows keep their MBFile blob; new rows
 /// get a synthesized `bplist00` MBFile blob. `dry_run` reports the count and
 /// touches nothing.
-pub fn stage_media(
+pub fn stage_media(backup_dir: &Path, items: &[MediaItem], dry_run: bool) -> Result<usize, BackupError> {
+    stage_media_for_app(backup_dir, items, dry_run, WhatsAppApp::Standard)
+}
+
+/// `stage_media` targeting a WhatsApp app's domain (standard vs Business).
+pub fn stage_media_for_app(
     backup_dir: &Path,
     items: &[MediaItem],
     dry_run: bool,
+    app: WhatsAppApp,
 ) -> Result<usize, BackupError> {
     if !backup_dir.join("Manifest.db").exists() {
         return Err(BackupError::MissingManifest(backup_dir.to_path_buf()));
@@ -263,7 +311,7 @@ pub fn stage_media(
     }
     let mut staged = 0usize;
     for item in items {
-        let file_id = compute_file_id(WHATSAPP_DOMAIN, &item.relative_path);
+        let file_id = compute_file_id(app.domain(), &item.relative_path);
         let target_dir = backup_dir.join(&file_id[..2]);
         fs::create_dir_all(&target_dir)?;
         fs::copy(&item.source_path, target_dir.join(&file_id))?;
@@ -272,7 +320,7 @@ pub fn stage_media(
         upsert_files_row(
             &backup_dir.join("Manifest.db"),
             &file_id,
-            WHATSAPP_DOMAIN,
+            app.domain(),
             &item.relative_path,
             true,
             Some(mbfile),
@@ -589,5 +637,13 @@ mod tests {
             dict.get("$archiver").and_then(plist::Value::as_string),
             Some("NSKeyedArchiver")
         );
+    }
+
+    #[test]
+    fn business_domain_produces_distinct_file_id() {
+        let std_id = compute_file_id(WhatsAppApp::Standard.domain(), CHAT_STORAGE_REL_PATH);
+        let smb_id = compute_file_id(WhatsAppApp::Business.domain(), CHAT_STORAGE_REL_PATH);
+        assert_ne!(std_id, smb_id);
+        assert_eq!(smb_id.len(), 40);
     }
 }

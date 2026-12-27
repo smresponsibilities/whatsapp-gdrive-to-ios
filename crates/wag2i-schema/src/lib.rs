@@ -1,7 +1,7 @@
-//! Converts Android `msgstore.db` (chat, jid, message, message_media) into an
-//! iOS CoreData `ChatStorage.sqlite` schema (ZWACHATSESSION, ZWAMESSAGE,
-//! ZWAMEDIAITEM), adjusting Unix timestamps (1970) to Apple CoreData
-//! timestamps (2001).
+//! Converts Android `msgstore.db` (chat, jid, message, message_media, quoted
+//! messages, reactions, @lid mapping) into an iOS CoreData
+//! `ChatStorage.sqlite` schema (ZWACHATSESSION, ZWAMESSAGE, ZWAMEDIAITEM),
+//! adjusting Unix timestamps (1970) to Apple CoreData timestamps (2001).
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -25,6 +25,9 @@ pub struct ConversionReport {
     pub messages_migrated: usize,
     pub media_rows_detected: usize,
     pub media_migrated: usize,
+    pub replies_linked: usize,
+    pub reactions_migrated: usize,
+    pub lids_resolved: usize,
     pub dry_run: bool,
 }
 
@@ -43,6 +46,85 @@ fn has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, SchemaE
         }
     }
     Ok(false)
+}
+
+fn has_table(conn: &Connection, table: &str) -> Result<bool, SchemaError> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        params![table],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
+/// Resolves `@lid` JIDs to phone-number JIDs when Android's `jid_map` table is
+/// present. Older/minimal msgstores simply get an empty map.
+pub fn load_lid_map(src: &Connection) -> Result<HashMap<String, String>, SchemaError> {
+    let mut map = HashMap::new();
+    if !has_table(src, "jid_map")? || !has_table(src, "jid")? {
+        return Ok(map);
+    }
+    let mut stmt = src.prepare(
+        "SELECT lid.raw_string, phone.raw_string
+         FROM jid_map m
+         JOIN jid lid ON m.lid_row_id = lid._id
+         JOIN jid phone ON m.jid_row_id = phone._id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (lid, phone) = row?;
+        map.insert(lid, phone);
+    }
+    Ok(map)
+}
+
+/// Loads `(child_key_id -> quoted_parent_key_id)` when `message_quoted` is
+/// present.
+pub fn load_reply_links(src: &Connection) -> Result<HashMap<String, String>, SchemaError> {
+    let mut links = HashMap::new();
+    if !has_table(src, "message_quoted")? || !has_table(src, "message")? {
+        return Ok(links);
+    }
+    let mut stmt = src.prepare(
+        "SELECT m.key_id, q.key_id
+         FROM message_quoted q
+         JOIN message m ON q.message_row_id = m._id
+         WHERE m.key_id IS NOT NULL AND q.key_id IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (child_id, parent_id) = row?;
+        links.insert(child_id, parent_id);
+    }
+    Ok(links)
+}
+
+/// Loads `(target_message_key_id -> emoji)` when `message_add_on` +
+/// `message_add_on_reaction` exist.
+pub fn load_reactions(src: &Connection) -> Result<HashMap<String, String>, SchemaError> {
+    let mut out = HashMap::new();
+    if !has_table(src, "message_add_on")? || !has_table(src, "message_add_on_reaction")? {
+        return Ok(out);
+    }
+    let mut stmt = src.prepare(
+        "SELECT m.key_id, r.reaction
+         FROM message_add_on a
+         JOIN message_add_on_reaction r ON r.message_add_on_row_id = a._id
+         JOIN message m ON a.parent_message_row_id = m._id
+         WHERE m.key_id IS NOT NULL AND r.reaction IS NOT NULL AND r.reaction != ''",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (msg_key, emoji) = row?;
+        out.insert(msg_key, emoji);
+    }
+    Ok(out)
 }
 
 pub fn init_ios_schema(conn: &Connection) -> Result<(), SchemaError> {
@@ -66,7 +148,9 @@ pub fn init_ios_schema(conn: &Connection) -> Result<(), SchemaError> {
             ZSTANZAID TEXT,
             ZMESSAGETYPE INTEGER DEFAULT 0,
             ZSORT INTEGER DEFAULT 0,
-            ZMEDIAITEM INTEGER
+            ZMEDIAITEM INTEGER,
+            ZPARENTMESSAGE INTEGER,
+            ZREACTIONTEXT TEXT
         );
         CREATE TABLE IF NOT EXISTS ZWAMEDIAITEM (
             Z_PK INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -167,11 +251,22 @@ pub fn convert_msgstore_to_ios(
              WHERE mm.file_path IS NOT NULL"
         ))?;
         media_rows = media_stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
     }
 
+    // Android auxiliary tables: @lid mapping, reply links, reactions. All
+    // guarded so older/minimal msgstores simply skip them.
+    let lid_map = load_lid_map(&src)?;
+    let reply_links = load_reply_links(&src)?;
+    let reactions = load_reactions(&src)?;
+
     let mut media_migrated = 0usize;
+    let mut replies_linked = 0usize;
+    let mut reactions_migrated = 0usize;
+    let mut lids_resolved = 0usize;
 
     if !dry_run {
         let mut dst = Connection::open(ios_db_path)?;
@@ -180,14 +275,21 @@ pub fn convert_msgstore_to_ios(
 
         let mut chat_map = HashMap::new();
         for (old_id, jid, name, archived) in &chats {
+            // @lid JIDs map to phone-number JIDs when the mapping is present.
+            let resolved_jid = if let Some(phone) = lid_map.get(jid) {
+                lids_resolved += 1;
+                phone.clone()
+            } else {
+                jid.clone()
+            };
             tx.execute(
                 "INSERT OR IGNORE INTO ZWACHATSESSION (ZCONTACTJID, ZPARTNERNAME, ZARCHIVED)
                  VALUES (?1, ?2, ?3)",
-                params![jid, name, archived],
+                params![resolved_jid, name, archived],
             )?;
             let pk: i64 = tx.query_row(
                 "SELECT Z_PK FROM ZWACHATSESSION WHERE ZCONTACTJID = ?1",
-                params![jid],
+                params![resolved_jid],
                 |r| r.get(0),
             )?;
             chat_map.insert(*old_id, pk);
@@ -221,11 +323,7 @@ pub fn convert_msgstore_to_ios(
         // path "Message/Media/<basename>" that inject stages files at.
         let mut used_names = HashMap::<String, i64>::new();
         for (key_id, file_path, file_size) in &media_rows {
-            let base = file_path
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(file_path)
-                .to_string();
+            let base = file_path.rsplit(['/', '\\']).next().unwrap_or(file_path).to_string();
             let n = used_names.entry(base.clone()).or_insert(0);
             *n += 1;
             let rel = if *n == 1 {
@@ -250,6 +348,31 @@ pub fn convert_msgstore_to_ios(
                 }
             }
         }
+
+        // Replies: point the child message's ZPARENTMESSAGE at its quoted
+        // parent, matched by stanza id.
+        for (child_key, parent_key) in &reply_links {
+            let updated = tx.execute(
+                "UPDATE ZWAMESSAGE
+                 SET ZPARENTMESSAGE = (SELECT Z_PK FROM ZWAMESSAGE WHERE ZSTANZAID = ?1)
+                 WHERE ZSTANZAID = ?2",
+                params![parent_key, child_key],
+            )?;
+            if updated > 0 {
+                replies_linked += 1;
+            }
+        }
+
+        // Reactions: stamp the emoji on the target message.
+        for (target_key, emoji) in &reactions {
+            let updated = tx.execute(
+                "UPDATE ZWAMESSAGE SET ZREACTIONTEXT = ?1 WHERE ZSTANZAID = ?2",
+                params![emoji, target_key],
+            )?;
+            if updated > 0 {
+                reactions_migrated += 1;
+            }
+        }
         tx.commit()?;
     }
 
@@ -258,6 +381,9 @@ pub fn convert_msgstore_to_ios(
         messages_migrated: messages.len(),
         media_rows_detected,
         media_migrated,
+        replies_linked,
+        reactions_migrated,
+        lids_resolved,
         dry_run,
     })
 }
@@ -300,6 +426,9 @@ mod tests {
         assert_eq!(report.chats_migrated, 1);
         assert_eq!(report.messages_migrated, 1);
         assert_eq!(report.media_migrated, 0);
+        assert_eq!(report.replies_linked, 0);
+        assert_eq!(report.reactions_migrated, 0);
+        assert_eq!(report.lids_resolved, 0);
         assert!(report.dry_run);
         assert!(
             !dst_path.exists(),
@@ -336,6 +465,9 @@ mod tests {
         assert_eq!(report.messages_migrated, 3);
         assert_eq!(report.media_rows_detected, 1);
         assert_eq!(report.media_migrated, 1);
+        assert_eq!(report.replies_linked, 0);
+        assert_eq!(report.reactions_migrated, 0);
+        assert_eq!(report.lids_resolved, 0);
         assert!(!report.dry_run);
         assert!(dst_path.exists());
 
@@ -354,7 +486,11 @@ mod tests {
             .unwrap();
         assert_eq!(media_count, 1);
         let local: String = ios
-            .query_row("SELECT ZMEDIALOCALPATH FROM ZWAMEDIAITEM", [], |r| r.get(0))
+            .query_row(
+                "SELECT ZMEDIALOCALPATH FROM ZWAMEDIAITEM",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(local, "Message/Media/IMG-1001.jpg");
         let size: i64 = ios
@@ -383,6 +519,77 @@ mod tests {
             let expected = last.entry(session).and_modify(|s| *s += 1).or_insert(1);
             assert_eq!(sort, *expected);
         }
+
+        drop(ios);
+        let _ = std::fs::remove_file(src_path);
+        let _ = std::fs::remove_file(dst_path);
+    }
+
+    #[test]
+    fn links_replies_reactions_and_lids() {
+        let src_path = temp_path("parity_src");
+        let dst_path = temp_path("parity_dst");
+        let src = Connection::open(&src_path).unwrap();
+        src.execute_batch(
+            "CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT);
+             CREATE TABLE jid_map (_id INTEGER PRIMARY KEY, lid_row_id INTEGER, jid_row_id INTEGER);
+             CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, archived INTEGER);
+             CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, from_me INTEGER,
+                                   key_id TEXT, timestamp INTEGER, text_data TEXT, message_type INTEGER);
+             CREATE TABLE message_quoted (_id INTEGER PRIMARY KEY, message_row_id INTEGER, key_id TEXT);
+             CREATE TABLE message_add_on (_id INTEGER PRIMARY KEY, parent_message_row_id INTEGER);
+             CREATE TABLE message_add_on_reaction (_id INTEGER PRIMARY KEY, message_add_on_row_id INTEGER,
+                                                   reaction TEXT);
+             INSERT INTO jid VALUES (1, '15550001111@s.whatsapp.net'),
+                                    (2, '15550001111.0:123@lid'),
+                                    (3, '15550001111.0:123@lid');
+             INSERT INTO jid_map VALUES (1, 2, 1);
+             INSERT INTO chat VALUES (10, 3, 'Chat', 0);
+             INSERT INTO message VALUES (1, 10, 0, 'K1', 1700000000000, 'parent', 0),
+                                        (2, 10, 1, 'K2', 1700000005000, 'reply', 0),
+                                        (3, 10, 0, 'K3', 1700000010000, 'reacted', 0);
+             INSERT INTO message_quoted VALUES (1, 2, 'K1');
+             INSERT INTO message_add_on VALUES (1, 3);
+             INSERT INTO message_add_on_reaction VALUES (1, 1, '👍');",
+        )
+        .unwrap();
+        drop(src);
+
+        let report = convert_msgstore_to_ios(&src_path, &dst_path, false).unwrap();
+        assert_eq!(report.lids_resolved, 1);
+        assert_eq!(report.replies_linked, 1);
+        assert_eq!(report.reactions_migrated, 1);
+
+        let ios = Connection::open(&dst_path).unwrap();
+        let chat_jid: String = ios
+            .query_row("SELECT ZCONTACTJID FROM ZWACHATSESSION", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chat_jid, "15550001111@s.whatsapp.net");
+
+        let parent_pk: i64 = ios
+            .query_row(
+                "SELECT Z_PK FROM ZWAMESSAGE WHERE ZSTANZAID = 'K1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let child_parent: Option<i64> = ios
+            .query_row(
+                "SELECT ZPARENTMESSAGE FROM ZWAMESSAGE WHERE ZSTANZAID = 'K2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_parent, Some(parent_pk));
+
+        let emoji: String = ios
+            .query_row(
+                "SELECT ZREACTIONTEXT FROM ZWAMESSAGE WHERE ZSTANZAID = 'K3'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(emoji, "👍");
 
         drop(ios);
         let _ = std::fs::remove_file(src_path);

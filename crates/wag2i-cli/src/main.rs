@@ -16,7 +16,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Check local environment and locate Windows iPhone backup folders.
-    Doctor,
+    Doctor {
+        /// Print fileIDs for WhatsApp Business instead of the standard app.
+        #[arg(long)]
+        business: bool,
+    },
     /// Decrypt a WhatsApp .crypt15 backup locally using a 64-digit hex key.
     Decrypt {
         #[arg(long)]
@@ -50,6 +54,9 @@ enum Commands {
         /// Optional directory with Android WhatsApp media files to stage too.
         #[arg(long)]
         media_dir: Option<PathBuf>,
+        /// Target a WhatsApp Business backup instead of the standard app.
+        #[arg(long)]
+        business: bool,
         /// Report what would happen; creates no files.
         #[arg(long)]
         dry_run: bool,
@@ -78,7 +85,12 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Doctor => {
+        Commands::Doctor { business } => {
+            let app = if business {
+                wag2i_iosbackup::WhatsAppApp::Business
+            } else {
+                wag2i_iosbackup::WhatsAppApp::Standard
+            };
             println!("wag2i doctor — checking Windows iPhone backup paths:");
             for root in wag2i_iosbackup::default_windows_backup_roots() {
                 let status = if root.exists() { "FOUND" } else { "missing" };
@@ -87,7 +99,7 @@ fn main() -> Result<()> {
             println!(
                 "Expected ChatStorage.sqlite fileID: {}",
                 wag2i_iosbackup::compute_file_id(
-                    wag2i_iosbackup::WHATSAPP_DOMAIN,
+                    app.domain(),
                     wag2i_iosbackup::CHAT_STORAGE_REL_PATH
                 )
             );
@@ -135,15 +147,22 @@ fn main() -> Result<()> {
             out_backup,
             chat_storage,
             media_dir,
+            business,
             dry_run,
             force,
         } => {
-            let file_id = wag2i_iosbackup::stage_and_inject_chat_storage(
+            let app = if business {
+                wag2i_iosbackup::WhatsAppApp::Business
+            } else {
+                wag2i_iosbackup::WhatsAppApp::Standard
+            };
+            let file_id = wag2i_iosbackup::stage_and_inject_chat_storage_for_app(
                 &backup,
                 &out_backup,
                 &chat_storage,
                 dry_run,
                 force,
+                app,
             )?;
             let mode = if dry_run { "DRY RUN" } else { "INJECTED" };
             println!("[{mode}] fileID = {file_id}");
@@ -160,7 +179,8 @@ fn main() -> Result<()> {
                         unresolved
                     );
                 } else {
-                    let staged = wag2i_iosbackup::stage_media(&out_backup, &items, false)?;
+                    let staged =
+                        wag2i_iosbackup::stage_media_for_app(&out_backup, &items, false, app)?;
                     println!("[INJECTED] Staged {staged} media item(s) ({unresolved} unresolved)");
                 }
             }

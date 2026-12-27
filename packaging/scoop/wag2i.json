@@ -1,0 +1,24 @@
+{
+    "version": "VERSION_PLACEHOLDER",
+    "description": "Local-first Rust CLI to transfer WhatsApp Google Drive (.crypt15) & Android backups to iOS without iCloud.",
+    "homepage": "https://github.com/smresponsibilities/whatsapp-gdrive-to-ios",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/smresponsibilities/whatsapp-gdrive-to-ios/releases/download/vVERSION_PLACEHOLDER/wag2i-vVERSION_PLACEHOLDER-x86_64-pc-windows-msvc.zip",
+            "hash": "REPLACE_ON_RELEASE"
+        }
+    },
+    "bin": "wag2i.exe",
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/smresponsibilities/whatsapp-gdrive-to-ios/releases/download/v$version/wag2i-v$version-x86_64-pc-windows-msvc.zip",
+                "hash": {
+                    "url": "$url.sha256"
+                }
+            }
+        }
+    }
+}

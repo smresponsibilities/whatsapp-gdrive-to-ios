@@ -81,6 +81,24 @@ wag2i pull --experimental --out-dir <out-dir> --dry-run  # list remote entries o
 - Downloads are verified by MD5, already-verified files are skipped (resume),
   and mismatches fail fast with the offending filename.
 
+### WhatsApp Business
+
+```powershell
+wag2i doctor --business   # prints the ChatStorage fileID for WhatsAppSMB.shared
+wag2i inject --backup <UDID-dir> --out-backup <staged-dir> --chat-storage ChatStorage.sqlite --business
+```
+
+`--business` targets WhatsApp Business backups, whose shared container uses the
+`AppDomainGroup-group.net.whatsapp.WhatsAppSMB.shared` domain (chat, media and
+Manifest registration all follow it).
+
+### Packaging
+
+Every GitHub Release (v0.4.0+) also carries stamped Scoop and WinGet manifests
+(`dist/wag2i.json`, `dist/smresponsibilities.wag2i.yaml`) with the real version
+and SHA-256. Add this repository as a Scoop bucket to install with
+`scoop install wag2i`, or submit the WinGet manifest to microsoft/winget-pkgs.
+
 ## Workspace
 
 - `crates/wag2i-crypto` — crypt15 key derivation, AES-256-GCM, gunzip

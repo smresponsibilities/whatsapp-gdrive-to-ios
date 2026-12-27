@@ -1,0 +1,19 @@
+PackageIdentifier: smresponsibilities.wag2i
+PackageVersion: VERSION_PLACEHOLDER
+PackageLocale: en-US
+Publisher: smresponsibilities
+PackageName: wag2i
+License: MIT
+ShortDescription: Local-first Rust CLI to transfer WhatsApp Google Drive (.crypt15) & Android backups to iOS without iCloud.
+PackageUrl: https://github.com/smresponsibilities/whatsapp-gdrive-to-ios
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: wag2i.exe
+        PortableCommandAlias: wag2i
+    InstallerUrl: https://github.com/smresponsibilities/whatsapp-gdrive-to-ios/releases/download/vVERSION_PLACEHOLDER/wag2i-vVERSION_PLACEHOLDER-x86_64-pc-windows-msvc.zip
+    InstallerSha256: REPLACE_ON_RELEASE
+ManifestType: singleton
+ManifestVersion: 1.6.0
