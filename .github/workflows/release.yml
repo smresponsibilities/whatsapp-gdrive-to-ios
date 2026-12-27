@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+        default: "v0.1.0"
 
 permissions:
   contents: write
@@ -13,8 +20,35 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and create tag (workflow_dispatch only)
+        id: tag
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $t = "${{ inputs.tag }}".Trim()
+            if ($t -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+              throw "Invalid tag format: $t (expected vX.Y.Z)"
+            }
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            $exists = git tag -l $t
+            if (-not $exists) {
+              git tag -a $t -m "Release $t"
+              git push origin $t
+            }
+            "version=$t" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "version=$env:GITHUB_REF_NAME" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+
+      - name: Verify tests before release
+        run: cargo test --workspace -- --nocapture
 
       - name: Build release
         run: cargo build --release --workspace
@@ -22,17 +56,17 @@ jobs:
       - name: Package zip and checksum
         shell: pwsh
         run: |
-          $ver = $env:GITHUB_REF_NAME
-          $outDir = "dist"
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $zip = "$outDir/wag2i-$ver-x86_64-pc-windows-msvc.zip"
+          $ver = "${{ steps.tag.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $zip = "dist/wag2i-$ver-x86_64-pc-windows-msvc.zip"
           Compress-Archive -Path "target/release/wag2i.exe","README.md" -DestinationPath $zip -Force
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
-          "$hash  wag2i-$ver-x86_64-pc-windows-msvc.zip" | Set-Content "$zip.sha256"
+          $h = (Get-FileHash $zip -Algorithm SHA256).Hash
+          "$h  wag2i-$ver-x86_64-pc-windows-msvc.zip" | Set-Content "$zip.sha256"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.tag.outputs.version }}
           files: |
             dist/*.zip
             dist/*.sha256
