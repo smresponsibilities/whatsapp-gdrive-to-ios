@@ -1,11 +1,13 @@
 //! Windows Apple Devices / iTunes backup discovery and a safe staged
 //! `Manifest.db` patcher for ChatStorage.sqlite and WhatsApp media.
 
+use plist::{Dictionary, Integer, Uid, Value};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const WHATSAPP_DOMAIN: &str = "AppDomainGroup-group.net.whatsapp.WhatsApp.shared";
@@ -72,17 +74,71 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), BackupError> {
     Ok(())
 }
 
+/// Synthesizes a valid `bplist00` NSKeyedArchiver `MBFile` blob for new media
+/// rows in `Manifest.db`.
+pub fn build_mbfile_plist(relative_path: &str, size_bytes: u64) -> Result<Vec<u8>, BackupError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let mut file_obj = Dictionary::new();
+    file_obj.insert("$class".into(), Value::Uid(Uid::new(3)));
+    file_obj.insert("RelativePath".into(), Value::Uid(Uid::new(2)));
+    file_obj.insert("Size".into(), Value::Integer(Integer::from(size_bytes)));
+    file_obj.insert("Mode".into(), Value::Integer(Integer::from(0o100644_i64)));
+    file_obj.insert("Flags".into(), Value::Integer(Integer::from(1_i64)));
+    file_obj.insert("Birth".into(), Value::Integer(Integer::from(now)));
+    file_obj.insert("LastModified".into(), Value::Integer(Integer::from(now)));
+    file_obj.insert("LastStatusChange".into(), Value::Integer(Integer::from(now)));
+    file_obj.insert("UserID".into(), Value::Integer(Integer::from(501_i64)));
+    file_obj.insert("GroupID".into(), Value::Integer(Integer::from(501_i64)));
+    file_obj.insert("ProtectionClass".into(), Value::Integer(Integer::from(3_i64)));
+
+    let mut class_obj = Dictionary::new();
+    class_obj.insert("$classname".into(), Value::String("MBFile".into()));
+    class_obj.insert(
+        "$classes".into(),
+        Value::Array(vec![
+            Value::String("MBFile".into()),
+            Value::String("NSObject".into()),
+        ]),
+    );
+
+    let objects = Value::Array(vec![
+        Value::String("$null".into()),
+        Value::Dictionary(file_obj),
+        Value::String(relative_path.into()),
+        Value::Dictionary(class_obj),
+    ]);
+
+    let mut top = Dictionary::new();
+    top.insert("root".into(), Value::Uid(Uid::new(1)));
+
+    let mut root = Dictionary::new();
+    root.insert("$version".into(), Value::Integer(Integer::from(100_000_i64)));
+    root.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+    root.insert("$top".into(), Value::Dictionary(top));
+    root.insert("$objects".into(), objects);
+
+    let mut buf = Vec::new();
+    plist::to_writer_binary(&mut buf, &Value::Dictionary(root))
+        .map_err(|e| BackupError::Io(std::io::Error::other(e.to_string())))?;
+    Ok(buf)
+}
+
 /// Updates Manifest.db for (domain, relativePath). An existing row keeps its
 /// MBFile blob byte-for-byte and only gets domain/relativePath/flags
-/// normalised; without an existing row, `allow_new` inserts one with an empty
-/// blob, otherwise the caller is refused. fileID is stored as the raw 20-byte
-/// blob, as iTunes does.
+/// normalised; without an existing row, `allow_new` inserts one using
+/// `new_file_blob` (a synthesized MBFile plist for media, refused for
+/// ChatStorage). fileID is stored as the raw 20-byte blob, as iTunes does.
 fn upsert_files_row(
     manifest_path: &Path,
     file_id: &str,
     domain: &str,
     relative_path: &str,
     allow_new: bool,
+    new_file_blob: Option<Vec<u8>>,
 ) -> Result<(), BackupError> {
     let conn = Connection::open(manifest_path)?;
     let id_blob = hex::decode(file_id).expect("compute_file_id returns valid hex");
@@ -107,8 +163,13 @@ fn upsert_files_row(
             }
             conn.execute(
                 "INSERT INTO Files (fileID, domain, relativePath, flags, file)
-                 VALUES (?1, ?2, ?3, 1, X'')",
-                params![&id_blob, domain, relative_path],
+                 VALUES (?1, ?2, ?3, 1, ?4)",
+                params![
+                    &id_blob,
+                    domain,
+                    relative_path,
+                    new_file_blob.unwrap_or_default()
+                ],
             )?;
         }
     }
@@ -162,6 +223,7 @@ pub fn stage_and_inject_chat_storage(
         WHATSAPP_DOMAIN,
         CHAT_STORAGE_REL_PATH,
         false,
+        None,
     )?;
 
     Ok(file_id)
@@ -177,7 +239,8 @@ pub struct MediaItem {
 
 /// Copies each media file into `backup_dir` under its SHA-1 fileID and
 /// registers it in Manifest.db. Existing rows keep their MBFile blob; new rows
-/// get an empty blob. `dry_run` reports the count and touches nothing.
+/// get a synthesized `bplist00` MBFile blob. `dry_run` reports the count and
+/// touches nothing.
 pub fn stage_media(
     backup_dir: &Path,
     items: &[MediaItem],
@@ -195,12 +258,15 @@ pub fn stage_media(
         let target_dir = backup_dir.join(&file_id[..2]);
         fs::create_dir_all(&target_dir)?;
         fs::copy(&item.source_path, target_dir.join(&file_id))?;
+        let size = fs::metadata(&item.source_path)?.len();
+        let mbfile = build_mbfile_plist(&item.relative_path, size)?;
         upsert_files_row(
             &backup_dir.join("Manifest.db"),
             &file_id,
             WHATSAPP_DOMAIN,
             &item.relative_path,
             true,
+            Some(mbfile),
         )?;
         staged += 1;
     }
@@ -506,5 +572,17 @@ mod tests {
             std::ffi::OsStr::new("IMG-1.jpg")
         );
         assert_eq!(items[0].relative_path, "Message/Media/IMG-1.jpg");
+    }
+
+    #[test]
+    fn mbfile_plist_is_valid_bplist00() {
+        let blob = build_mbfile_plist("Message/Media/photo.jpg", 4096).unwrap();
+        assert!(blob.starts_with(b"bplist00"));
+        let parsed = plist::Value::from_reader(std::io::Cursor::new(&blob)).unwrap();
+        let dict = parsed.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("$archiver").and_then(plist::Value::as_string),
+            Some("NSKeyedArchiver")
+        );
     }
 }

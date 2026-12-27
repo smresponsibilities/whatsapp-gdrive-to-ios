@@ -57,6 +57,21 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// [Experimental] Pull WhatsApp backup files from Google Drive appDataFolder.
+    Pull {
+        /// Acknowledge experimental Google Drive pull support.
+        #[arg(long)]
+        experimental: bool,
+        /// Environment variable holding your Android backup auth token.
+        #[arg(long, default_value = "WAG2I_GDRIVE_TOKEN")]
+        token_env: String,
+        /// Output directory for downloaded backup files.
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// List remote entries without downloading.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -94,6 +109,33 @@ fn main() -> Result<()> {
             let report = wag2i_schema::convert_msgstore_to_ios(&input, &output, dry_run)
                 .with_context(|| format!("cannot convert {}", input.display()))?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Pull {
+            experimental,
+            token_env,
+            out_dir,
+            dry_run,
+        } => {
+            if !experimental {
+                anyhow::bail!(
+                    "`wag2i pull` is experimental. Re-run with `--experimental` or use local `--input msgstore.db.crypt15` with `wag2i decrypt`."
+                );
+            }
+            let _cfg = wag2i_gdrive::PullConfig {
+                token_env: token_env.clone(),
+                out_dir,
+                dry_run,
+            };
+            if std::env::var(&token_env)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .is_none()
+            {
+                return Err(wag2i_gdrive::GDriveError::MissingAuthToken(token_env).into());
+            }
+            anyhow::bail!(
+                "Live gpsoauth HTTP transport is scheduled for v0.3.1; use local `wag2i decrypt --input msgstore.db.crypt15` for now."
+            );
         }
         Commands::Inject {
             backup,

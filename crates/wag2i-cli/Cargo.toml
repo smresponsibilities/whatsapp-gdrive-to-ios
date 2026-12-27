@@ -15,3 +15,4 @@ serde_json.workspace = true
 wag2i-crypto = { path = "../wag2i-crypto" }
 wag2i-schema = { path = "../wag2i-schema" }
 wag2i-iosbackup = { path = "../wag2i-iosbackup" }
+wag2i-gdrive = { path = "../wag2i-gdrive" }

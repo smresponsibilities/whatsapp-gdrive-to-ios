@@ -62,7 +62,22 @@ Details:
   preserved byte-for-byte; only the domain/relativePath/flags columns are
   normalised.
 - If there is no existing `Files` row for the fileID, `wag2i inject` refuses
-  rather than synthesizing an empty MBFile blob.
+  rather than synthesizing a blob for `ChatStorage.sqlite`. New **media** rows
+  get a valid `bplist00` NSKeyedArchiver `MBFile` blob (path, size, mode,
+  timestamps) synthesized automatically.
+
+### Google Drive pull (experimental)
+
+```powershell
+wag2i pull --experimental --out-dir <out-dir> --dry-run   # list remote entries
+```
+
+- Auth token is read from the `WAG2I_GDRIVE_TOKEN` environment variable
+  (override with `--token-env`).
+- The `DriveTransport` trait + MD5 verification, resume-skip and dry-run
+  reporting are implemented; the live gpsoauth HTTP transport lands in v0.3.1.
+  Until then, `wag2i pull --experimental` errors with guidance to use a local
+  `msgstore.db.crypt15` + `wag2i decrypt`.
 
 ## Workspace
 

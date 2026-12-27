@@ -1,0 +1,11 @@
+[package]
+name = "wag2i-gdrive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+md-5.workspace = true
+hex.workspace = true

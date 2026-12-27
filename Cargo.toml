@@ -4,6 +4,7 @@ members = [
     "crates/wag2i-crypto",
     "crates/wag2i-schema",
     "crates/wag2i-iosbackup",
+    "crates/wag2i-gdrive",
     "crates/wag2i-cli",
 ]
 
@@ -26,3 +27,5 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 clap = { version = "4.5", features = ["derive"] }
+plist = "1.7"
+md-5 = "0.10"
