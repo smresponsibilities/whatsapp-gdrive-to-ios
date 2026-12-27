@@ -228,7 +228,7 @@ pub fn collect_media_items(
     let mut unresolved = 0usize;
     for rel in paths {
         let base = rel
-            .rsplit(|c| c == '/' || c == '\\')
+            .rsplit(['/', '\\'])
             .next()
             .unwrap_or(&rel)
             .to_string();
@@ -345,7 +345,7 @@ mod tests {
         let blob: Vec<u8> = dst_conn
             .query_row(
                 "SELECT file FROM Files WHERE fileID = ?1",
-                params![hex::decode(fid).unwrap()],
+                params![hex::decode(&fid).unwrap()],
                 |r| r.get(0),
             )
             .unwrap();
@@ -441,7 +441,7 @@ mod tests {
         let domain: String = conn
             .query_row(
                 "SELECT domain FROM Files WHERE fileID = ?1",
-                params![hex::decode(fid).unwrap()],
+                params![hex::decode(&fid).unwrap()],
                 |r| r.get(0),
             )
             .unwrap();
@@ -449,7 +449,7 @@ mod tests {
         let rel: String = conn
             .query_row(
                 "SELECT relativePath FROM Files WHERE fileID = ?1",
-                params![hex::decode(fid).unwrap()],
+                params![hex::decode(&fid).unwrap()],
                 |r| r.get(0),
             )
             .unwrap();

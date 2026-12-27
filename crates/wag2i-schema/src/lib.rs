@@ -222,7 +222,7 @@ pub fn convert_msgstore_to_ios(
         let mut used_names = HashMap::<String, i64>::new();
         for (key_id, file_path, file_size) in &media_rows {
             let base = file_path
-                .rsplit(|c| c == '/' || c == '\\')
+                .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or(file_path)
                 .to_string();
