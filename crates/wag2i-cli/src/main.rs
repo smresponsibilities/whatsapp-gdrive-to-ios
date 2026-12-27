@@ -75,10 +75,12 @@ fn main() -> Result<()> {
             );
         }
         Commands::Decrypt { key, input, output } => {
-            let raw = fs::read(&input).with_context(|| format!("cannot read {}", input.display()))?;
+            let raw =
+                fs::read(&input).with_context(|| format!("cannot read {}", input.display()))?;
             let root_key = wag2i_crypto::parse_hex_key(&key)?;
             let db_bytes = wag2i_crypto::decrypt_crypt15(&raw, &root_key)?;
-            fs::write(&output, &db_bytes).with_context(|| format!("cannot write {}", output.display()))?;
+            fs::write(&output, &db_bytes)
+                .with_context(|| format!("cannot write {}", output.display()))?;
             println!("Decrypted {} bytes -> {}", db_bytes.len(), output.display());
         }
         Commands::Convert {

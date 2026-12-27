@@ -30,10 +30,20 @@ pub enum BackupError {
 pub fn default_windows_backup_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(appdata) = std::env::var("APPDATA") {
-        roots.push(PathBuf::from(appdata).join("Apple Computer").join("MobileSync").join("Backup"));
+        roots.push(
+            PathBuf::from(appdata)
+                .join("Apple Computer")
+                .join("MobileSync")
+                .join("Backup"),
+        );
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
-        roots.push(PathBuf::from(profile).join("Apple").join("MobileSync").join("Backup"));
+        roots.push(
+            PathBuf::from(profile)
+                .join("Apple")
+                .join("MobileSync")
+                .join("Backup"),
+        );
     }
     roots
 }
@@ -76,7 +86,9 @@ pub fn stage_and_inject_chat_storage(
 ) -> Result<String, BackupError> {
     let src_manifest = source_backup_dir.join("Manifest.db");
     if !src_manifest.exists() {
-        return Err(BackupError::MissingManifest(source_backup_dir.to_path_buf()));
+        return Err(BackupError::MissingManifest(
+            source_backup_dir.to_path_buf(),
+        ));
     }
 
     let file_id = compute_file_id(WHATSAPP_DOMAIN, CHAT_STORAGE_REL_PATH);
@@ -86,7 +98,9 @@ pub fn stage_and_inject_chat_storage(
 
     if staged_backup_dir.exists() {
         if !force {
-            return Err(BackupError::DestinationExists(staged_backup_dir.to_path_buf()));
+            return Err(BackupError::DestinationExists(
+                staged_backup_dir.to_path_buf(),
+            ));
         }
         fs::remove_dir_all(staged_backup_dir)?;
     }
@@ -150,7 +164,11 @@ mod tests {
         conn.execute(
             "INSERT INTO Files (fileID, domain, relativePath, flags, file)
              VALUES (?1, ?2, ?3, 1, X'DEADBEEF')",
-            params![hex::decode(FILE_ID).unwrap(), WHATSAPP_DOMAIN, CHAT_STORAGE_REL_PATH],
+            params![
+                hex::decode(FILE_ID).unwrap(),
+                WHATSAPP_DOMAIN,
+                CHAT_STORAGE_REL_PATH
+            ],
         )
         .unwrap();
         conn.execute(
@@ -190,7 +208,10 @@ mod tests {
         );
         assert!(dst.join("Manifest.db").exists());
         // The source backup was not modified.
-        assert_eq!(fs::read(backup.join("Manifest.db")).unwrap(), manifest_before);
+        assert_eq!(
+            fs::read(backup.join("Manifest.db")).unwrap(),
+            manifest_before
+        );
         assert!(!backup.join("7c").exists());
 
         // The seeded MBFile blob survived byte-for-byte, and the unrelated row too.
@@ -252,12 +273,12 @@ mod tests {
         assert!(matches!(err, BackupError::DestinationExists(_)));
 
         stage_and_inject_chat_storage(&backup, &out, &new_db, false, true).unwrap();
-        assert!(!out.join("stale.txt").exists(), "stale content must be gone");
-        assert!(out.join("Manifest.db").exists());
-        assert_eq!(
-            fs::read(out.join("7c").join(FILE_ID)).unwrap(),
-            b"payload"
+        assert!(
+            !out.join("stale.txt").exists(),
+            "stale content must be gone"
         );
+        assert!(out.join("Manifest.db").exists());
+        assert_eq!(fs::read(out.join("7c").join(FILE_ID)).unwrap(), b"payload");
     }
 
     #[test]

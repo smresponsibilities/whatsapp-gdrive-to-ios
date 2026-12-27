@@ -132,7 +132,14 @@ pub fn convert_msgstore_to_ios(
     let mut msg_stmt = src.prepare(&msg_sql)?;
     let messages: Vec<(i64, i64, String, i64, Option<String>, i64)> = msg_stmt
         .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -229,7 +236,10 @@ mod tests {
         assert_eq!(report.chats_migrated, 1);
         assert_eq!(report.messages_migrated, 1);
         assert!(report.dry_run);
-        assert!(!dst_path.exists(), "dry run must not create the output file");
+        assert!(
+            !dst_path.exists(),
+            "dry run must not create the output file"
+        );
         let _ = std::fs::remove_file(src_path);
     }
 
@@ -273,9 +283,7 @@ mod tests {
         let sorts = ios
             .prepare("SELECT ZCHATSESSION, ZSORT FROM ZWAMESSAGE ORDER BY ZCHATSESSION, ZSORT")
             .unwrap()
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            })
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();

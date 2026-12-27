@@ -128,7 +128,10 @@ mod tests {
         let spaced = "00112233 44556677 8899aabb ccddeeff 00112233 44556677 8899aabb ccddeeff";
         assert_eq!(parse_hex_key(raw).unwrap(), parse_hex_key(spaced).unwrap());
         assert_eq!(parse_hex_key("abcd"), Err(CryptoError::InvalidKeyFormat));
-        assert_eq!(parse_hex_key(&"z".repeat(64)), Err(CryptoError::InvalidKeyFormat));
+        assert_eq!(
+            parse_hex_key(&"z".repeat(64)),
+            Err(CryptoError::InvalidKeyFormat)
+        );
     }
 
     fn build_frame(root_key: &[u8; 32], iv: &[u8; 16], plaintext: &[u8], footer: bool) -> Vec<u8> {
@@ -158,14 +161,20 @@ mod tests {
         assert_eq!(decrypted, b"SQLite format 3\0test");
 
         let wrong_key = parse_hex_key(&"cd".repeat(32)).unwrap();
-        assert_eq!(decrypt_crypt15(&frame, &wrong_key), Err(CryptoError::AuthFailed));
+        assert_eq!(
+            decrypt_crypt15(&frame, &wrong_key),
+            Err(CryptoError::AuthFailed)
+        );
     }
 
     #[test]
     fn frame_with_32byte_footer_round_trips() {
         let root_key = parse_hex_key(&"ef".repeat(32)).unwrap();
         let frame = build_frame(&root_key, &[3u8; 16], b"SQLite format 3\0footer", true);
-        assert_eq!(decrypt_crypt15(&frame, &root_key).unwrap(), b"SQLite format 3\0footer");
+        assert_eq!(
+            decrypt_crypt15(&frame, &root_key).unwrap(),
+            b"SQLite format 3\0footer"
+        );
     }
 
     #[test]
@@ -173,7 +182,10 @@ mod tests {
         let mut frame = vec![0x12u8, 0x01, 0x0a, 0x10];
         frame.extend_from_slice(&[7u8; 16]);
         frame.extend_from_slice(&[9u8; 40]);
-        assert_eq!(decrypt_crypt15(&frame, &[0u8; 32]), Err(CryptoError::AuthFailed));
+        assert_eq!(
+            decrypt_crypt15(&frame, &[0u8; 32]),
+            Err(CryptoError::AuthFailed)
+        );
     }
 
     #[test]
@@ -184,6 +196,9 @@ mod tests {
             Err(CryptoError::TruncatedHeader)
         );
         // Valid-length frame whose header carries no IV field.
-        assert_eq!(decrypt_crypt15(&[0u8; 40], &root_key), Err(CryptoError::MissingIv));
+        assert_eq!(
+            decrypt_crypt15(&[0u8; 40], &root_key),
+            Err(CryptoError::MissingIv)
+        );
     }
 }
