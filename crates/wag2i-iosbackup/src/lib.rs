@@ -630,7 +630,11 @@ mod tests {
         conn.execute(
             "INSERT INTO Files (fileID, domain, relativePath, flags, file)
              VALUES (?1, ?2, ?3, 1, X'DEADBEEF')",
-            params![hex::decode(FILE_ID).unwrap(), WHATSAPP_DOMAIN, CHAT_STORAGE_REL_PATH],
+            params![
+                hex::decode(FILE_ID).unwrap(),
+                WHATSAPP_DOMAIN,
+                CHAT_STORAGE_REL_PATH
+            ],
         )
         .unwrap();
         drop(conn);
@@ -894,8 +898,8 @@ mod tests {
     #[test]
     fn patch_mbfile_plist_updates_size_and_digest() {
         let old = b"old-chatstorage-content".to_vec();
-        let blob = build_mbfile_plist("ChatStorage.sqlite", old.len() as u64, &sha1_bytes(&old))
-            .unwrap();
+        let blob =
+            build_mbfile_plist("ChatStorage.sqlite", old.len() as u64, &sha1_bytes(&old)).unwrap();
 
         let new = b"brand-new-chatstorage-bytes-longer".to_vec();
         let patched = patch_mbfile_plist(&blob, &new).unwrap();

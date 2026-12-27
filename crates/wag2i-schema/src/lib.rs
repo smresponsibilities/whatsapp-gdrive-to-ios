@@ -409,7 +409,11 @@ pub fn convert_msgstore_to_ios(
                 jid.clone()
             };
             if has_session_type {
-                let session_type = if resolved_jid.ends_with("@g.us") { 1 } else { 0 };
+                let session_type = if resolved_jid.ends_with("@g.us") {
+                    1
+                } else {
+                    0
+                };
                 tx.execute(
                     "INSERT OR IGNORE INTO ZWACHATSESSION
                      (ZCONTACTJID, ZPARTNERNAME, ZARCHIVED, ZSESSIONTYPE)
@@ -835,7 +839,8 @@ mod tests {
         .unwrap();
         drop(tpl);
 
-        let report = convert_msgstore_with_template(&src_path, Some(&tpl_path), &out_path, false).unwrap();
+        let report =
+            convert_msgstore_with_template(&src_path, Some(&tpl_path), &out_path, false).unwrap();
         assert_eq!(report.chats_migrated, 2);
         assert_eq!(report.media_migrated, 1);
         assert_eq!(report.replies_linked, 0);
@@ -867,11 +872,7 @@ mod tests {
             )
             .unwrap();
         let media_msg: Option<i64> = out
-            .query_row(
-                "SELECT ZMESSAGE FROM ZWAMEDIAITEM",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT ZMESSAGE FROM ZWAMEDIAITEM", [], |r| r.get(0))
             .unwrap();
         assert_eq!(media_msg, Some(msg_pk));
 
