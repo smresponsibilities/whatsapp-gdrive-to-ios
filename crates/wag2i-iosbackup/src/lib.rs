@@ -90,10 +90,16 @@ pub fn build_mbfile_plist(relative_path: &str, size_bytes: u64) -> Result<Vec<u8
     file_obj.insert("Flags".into(), Value::Integer(Integer::from(1_i64)));
     file_obj.insert("Birth".into(), Value::Integer(Integer::from(now)));
     file_obj.insert("LastModified".into(), Value::Integer(Integer::from(now)));
-    file_obj.insert("LastStatusChange".into(), Value::Integer(Integer::from(now)));
+    file_obj.insert(
+        "LastStatusChange".into(),
+        Value::Integer(Integer::from(now)),
+    );
     file_obj.insert("UserID".into(), Value::Integer(Integer::from(501_i64)));
     file_obj.insert("GroupID".into(), Value::Integer(Integer::from(501_i64)));
-    file_obj.insert("ProtectionClass".into(), Value::Integer(Integer::from(3_i64)));
+    file_obj.insert(
+        "ProtectionClass".into(),
+        Value::Integer(Integer::from(3_i64)),
+    );
 
     let mut class_obj = Dictionary::new();
     class_obj.insert("$classname".into(), Value::String("MBFile".into()));
@@ -116,7 +122,10 @@ pub fn build_mbfile_plist(relative_path: &str, size_bytes: u64) -> Result<Vec<u8
     top.insert("root".into(), Value::Uid(Uid::new(1)));
 
     let mut root = Dictionary::new();
-    root.insert("$version".into(), Value::Integer(Integer::from(100_000_i64)));
+    root.insert(
+        "$version".into(),
+        Value::Integer(Integer::from(100_000_i64)),
+    );
     root.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
     root.insert("$top".into(), Value::Dictionary(top));
     root.insert("$objects".into(), objects);
