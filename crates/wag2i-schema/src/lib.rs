@@ -392,6 +392,13 @@ pub fn convert_msgstore_to_ios(
         init_ios_schema(&dst)?;
         let tx = dst.transaction()?;
 
+        // Real iPhone ChatStorage templates vary: guard every optional column
+        // so --template never crashes on a database lacking, e.g., ZREACTIONTEXT.
+        let has_parent_col = has_column(&tx, "ZWAMESSAGE", "ZPARENTMESSAGE")?;
+        let has_reaction_col = has_column(&tx, "ZWAMESSAGE", "ZREACTIONTEXT")?;
+        let has_media_message = has_column(&tx, "ZWAMEDIAITEM", "ZMESSAGE")?;
+        let has_session_type = has_column(&tx, "ZWACHATSESSION", "ZSESSIONTYPE")?;
+
         let mut chat_map = HashMap::new();
         for (old_id, jid, name, archived) in &chats {
             // @lid JIDs map to phone-number JIDs when the mapping is present.
@@ -401,11 +408,21 @@ pub fn convert_msgstore_to_ios(
             } else {
                 jid.clone()
             };
-            tx.execute(
-                "INSERT OR IGNORE INTO ZWACHATSESSION (ZCONTACTJID, ZPARTNERNAME, ZARCHIVED)
-                 VALUES (?1, ?2, ?3)",
-                params![resolved_jid, name, archived],
-            )?;
+            if has_session_type {
+                let session_type = if resolved_jid.ends_with("@g.us") { 1 } else { 0 };
+                tx.execute(
+                    "INSERT OR IGNORE INTO ZWACHATSESSION
+                     (ZCONTACTJID, ZPARTNERNAME, ZARCHIVED, ZSESSIONTYPE)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![resolved_jid, name, archived, session_type],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT OR IGNORE INTO ZWACHATSESSION (ZCONTACTJID, ZPARTNERNAME, ZARCHIVED)
+                     VALUES (?1, ?2, ?3)",
+                    params![resolved_jid, name, archived],
+                )?;
+            }
             let pk: i64 = tx.query_row(
                 "SELECT Z_PK FROM ZWACHATSESSION WHERE ZCONTACTJID = ?1",
                 params![resolved_jid],
@@ -414,6 +431,9 @@ pub fn convert_msgstore_to_ios(
             chat_map.insert(*old_id, pk);
         }
 
+        // Track message PKs by stanza id so ZWAMEDIAITEM.ZMESSAGE back-pointers
+        // can be set when the template has that column.
+        let mut message_pks = HashMap::<String, i64>::new();
         let mut sorts = HashMap::<i64, i64>::new();
         for (chat_row_id, from_me, key_id, ts_ms, text_data, msg_type) in &messages {
             let Some(&session_pk) = chat_map.get(chat_row_id) else {
@@ -435,6 +455,11 @@ pub fn convert_msgstore_to_ios(
                     *sort
                 ],
             )?;
+            if let Some(kid) = key_id {
+                if !kid.is_empty() {
+                    message_pks.insert(kid.clone(), tx.last_insert_rowid());
+                }
+            }
         }
 
         // Media items: ZWAMEDIAITEM row per message_media, linked via
@@ -454,11 +479,29 @@ pub fn convert_msgstore_to_ios(
             } else {
                 format!("Message/Media/{base}_{n}")
             };
-            tx.execute(
-                "INSERT INTO ZWAMEDIAITEM (ZMEDIALOCALPATH, ZTITLE, ZFILESIZE)
-                 VALUES (?1, ?2, ?3)",
-                params![rel, base, file_size],
-            )?;
+            // Populate the ZWAMEDIAITEM.ZMESSAGE back-pointer when the
+            // template has that column so the CoreData relationship is intact.
+            let zmessage_pk: Option<i64> = if has_media_message {
+                key_id
+                    .as_deref()
+                    .filter(|kid| !kid.is_empty())
+                    .and_then(|kid| message_pks.get(kid).copied())
+            } else {
+                None
+            };
+            if let Some(mpk) = zmessage_pk {
+                tx.execute(
+                    "INSERT INTO ZWAMEDIAITEM (ZMEDIALOCALPATH, ZTITLE, ZFILESIZE, ZMESSAGE)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![rel, base, file_size, mpk],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO ZWAMEDIAITEM (ZMEDIALOCALPATH, ZTITLE, ZFILESIZE)
+                     VALUES (?1, ?2, ?3)",
+                    params![rel, base, file_size],
+                )?;
+            }
             let media_pk = tx.last_insert_rowid();
             media_migrated += 1;
             if let Some(kid) = key_id {
@@ -473,27 +516,32 @@ pub fn convert_msgstore_to_ios(
         }
 
         // Replies: point the child message's ZPARENTMESSAGE at its quoted
-        // parent, matched by stanza id.
-        for (child_key, parent_key) in &reply_links {
-            let updated = tx.execute(
-                "UPDATE ZWAMESSAGE
-                 SET ZPARENTMESSAGE = (SELECT Z_PK FROM ZWAMESSAGE WHERE ZSTANZAID = ?1)
-                 WHERE ZSTANZAID = ?2",
-                params![parent_key, child_key],
-            )?;
-            if updated > 0 {
-                replies_linked += 1;
+        // parent, matched by stanza id. Only when the template has the column.
+        if has_parent_col {
+            for (child_key, parent_key) in &reply_links {
+                let updated = tx.execute(
+                    "UPDATE ZWAMESSAGE
+                     SET ZPARENTMESSAGE = (SELECT Z_PK FROM ZWAMESSAGE WHERE ZSTANZAID = ?1)
+                     WHERE ZSTANZAID = ?2",
+                    params![parent_key, child_key],
+                )?;
+                if updated > 0 {
+                    replies_linked += 1;
+                }
             }
         }
 
-        // Reactions: stamp the emoji on the target message.
-        for (target_key, emoji) in &reactions {
-            let updated = tx.execute(
-                "UPDATE ZWAMESSAGE SET ZREACTIONTEXT = ?1 WHERE ZSTANZAID = ?2",
-                params![emoji, target_key],
-            )?;
-            if updated > 0 {
-                reactions_migrated += 1;
+        // Reactions: stamp the emoji on the target message. Real iOS
+        // templates often lack ZREACTIONTEXT; skip instead of crashing.
+        if has_reaction_col {
+            for (target_key, emoji) in &reactions {
+                let updated = tx.execute(
+                    "UPDATE ZWAMESSAGE SET ZREACTIONTEXT = ?1 WHERE ZSTANZAID = ?2",
+                    params![emoji, target_key],
+                )?;
+                if updated > 0 {
+                    reactions_migrated += 1;
+                }
             }
         }
         tx.commit()?;
@@ -748,6 +796,89 @@ mod tests {
         let nonexistent = temp_path("missing");
         let err = convert_msgstore_to_ios(&nonexistent, &nonexistent, true).unwrap_err();
         assert!(matches!(err, SchemaError::MissingSource(_)));
+    }
+
+    #[test]
+    fn template_without_reaction_column_succeeds() {
+        // A realistic iOS template: no ZPARENTMESSAGE / ZREACTIONTEXT on
+        // ZWAMESSAGE, but ZSESSIONTYPE on ZWACHATSESSION and ZMESSAGE on
+        // ZWAMEDIAITEM. Conversion must not emit any SQL errors and must set
+        // the columns it can.
+        let src_path = temp_path("real_src");
+        let tpl_path = temp_path("real_tpl");
+        let out_path = temp_path("real_out");
+
+        let src = Connection::open(&src_path).unwrap();
+        src.execute_batch(
+            "CREATE TABLE jid (_id INTEGER PRIMARY KEY, raw_string TEXT);
+             CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, archived INTEGER);
+             CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, from_me INTEGER,
+                                   key_id TEXT, timestamp INTEGER, text_data TEXT, message_type INTEGER);
+             CREATE TABLE message_media (_id INTEGER PRIMARY KEY, message_row_id INTEGER,
+                                         file_path TEXT, file_size INTEGER);
+             INSERT INTO jid VALUES (1, '15550001111@s.whatsapp.net'), (2, 'group123@g.us');
+             INSERT INTO chat VALUES (10, 1, 'Alice', 0), (20, 2, 'Group', 0);
+             INSERT INTO message VALUES (1, 10, 0, 'K1', 1700000000000, NULL, 1);
+             INSERT INTO message_media VALUES (1, 1, 'WhatsApp/Media/IMG-2.jpg', 999);",
+        )
+        .unwrap();
+        drop(src);
+
+        let tpl = Connection::open(&tpl_path).unwrap();
+        tpl.execute_batch(
+            "CREATE TABLE Z_PRIMARYKEY (Z_ENT INTEGER PRIMARY KEY, Z_NAME VARCHAR, Z_SUPER INTEGER, Z_MAX INTEGER);
+             INSERT INTO Z_PRIMARYKEY VALUES (1, 'WAChatSession', 0, 0), (2, 'WAMessage', 0, 0), (3, 'WAMediaItem', 0, 0);
+             CREATE TABLE ZWACHATSESSION (Z_PK INTEGER PRIMARY KEY AUTOINCREMENT, Z_ENT INTEGER, Z_OPT INTEGER, ZCONTACTJID TEXT UNIQUE, ZPARTNERNAME TEXT, ZARCHIVED INTEGER DEFAULT 0, ZMESSAGECOUNTER INTEGER DEFAULT 0, ZLASTMESSAGEDATE REAL DEFAULT 0, ZLASTMESSAGE INTEGER, ZSESSIONTYPE INTEGER DEFAULT 0);
+             CREATE TABLE ZWAMESSAGE (Z_PK INTEGER PRIMARY KEY AUTOINCREMENT, Z_ENT INTEGER, Z_OPT INTEGER, ZCHATSESSION INTEGER, ZFROMJID TEXT, ZISFROMME INTEGER, ZTEXT TEXT, ZMESSAGEDATE REAL, ZSTANZAID TEXT, ZMESSAGETYPE INTEGER DEFAULT 0, ZSORT INTEGER DEFAULT 0, ZMEDIAITEM INTEGER);
+             CREATE TABLE ZWAMEDIAITEM (Z_PK INTEGER PRIMARY KEY AUTOINCREMENT, Z_ENT INTEGER, Z_OPT INTEGER, ZMEDIALOCALPATH TEXT, ZTITLE TEXT, ZFILESIZE INTEGER DEFAULT 0, ZMESSAGE INTEGER);",
+        )
+        .unwrap();
+        drop(tpl);
+
+        let report = convert_msgstore_with_template(&src_path, Some(&tpl_path), &out_path, false).unwrap();
+        assert_eq!(report.chats_migrated, 2);
+        assert_eq!(report.media_migrated, 1);
+        assert_eq!(report.replies_linked, 0);
+        assert_eq!(report.reactions_migrated, 0);
+
+        let out = Connection::open(&out_path).unwrap();
+        let personal_type: i64 = out
+            .query_row(
+                "SELECT ZSESSIONTYPE FROM ZWACHATSESSION WHERE ZCONTACTJID = '15550001111@s.whatsapp.net'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(personal_type, 0);
+        let group_type: i64 = out
+            .query_row(
+                "SELECT ZSESSIONTYPE FROM ZWACHATSESSION WHERE ZCONTACTJID = 'group123@g.us'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(group_type, 1);
+
+        let msg_pk: i64 = out
+            .query_row(
+                "SELECT Z_PK FROM ZWAMESSAGE WHERE ZSTANZAID = 'K1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let media_msg: Option<i64> = out
+            .query_row(
+                "SELECT ZMESSAGE FROM ZWAMEDIAITEM",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(media_msg, Some(msg_pk));
+
+        drop(out);
+        let _ = std::fs::remove_file(src_path);
+        let _ = std::fs::remove_file(tpl_path);
+        let _ = std::fs::remove_file(out_path);
     }
 
     #[test]

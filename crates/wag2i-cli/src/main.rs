@@ -264,6 +264,33 @@ fn main() -> Result<()> {
                 app,
             )?;
 
+            // Stage media for real when --media-dir is given (dry-run only
+            // reports; the template DB carries the same ZWAMEDIAITEM rows).
+            let media_report = if let Some(ref mdir) = media_dir {
+                let db = if dry_run {
+                    template_db.as_path()
+                } else {
+                    out_chat_db.as_path()
+                };
+                let (items, unresolved) = wag2i_iosbackup::collect_media_items(db, mdir)?;
+                if dry_run {
+                    Some(serde_json::json!({
+                        "dry_run": true,
+                        "items": items.len(),
+                        "unresolved": unresolved
+                    }))
+                } else {
+                    let staged =
+                        wag2i_iosbackup::stage_media_for_app(&staged_backup, &items, false, app)?;
+                    Some(serde_json::json!({
+                        "staged": staged,
+                        "unresolved": unresolved
+                    }))
+                }
+            } else {
+                None
+            };
+
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -274,7 +301,7 @@ fn main() -> Result<()> {
                     "template_db": template_db,
                     "staged_backup": staged_backup,
                     "injected_file_id": injected_fid,
-                    "media_dir_provided": media_dir.is_some(),
+                    "media": media_report,
                     "conversion": report,
                 }))?
             );

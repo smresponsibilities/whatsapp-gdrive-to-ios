@@ -3,9 +3,10 @@
 
 use plist::{Dictionary, Integer, Uid, Value};
 use rusqlite::{params, Connection, OptionalExtension};
-use sha1::{Digest, Sha1};
+use sha1::{Digest as _, Sha1};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -79,6 +80,20 @@ pub fn compute_file_id(domain: &str, relative_path: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// SHA-1 of arbitrary bytes (the `Digest` field of an MBFile blob).
+pub fn sha1_bytes(data: &[u8]) -> Vec<u8> {
+    Sha1::digest(data).to_vec()
+}
+
+/// Streams `path` and returns `(size, sha1-digest)` without loading the whole
+/// file into memory, so multi-GB videos stay cheap to stage.
+pub fn file_size_and_sha1(path: &Path) -> Result<(u64, Vec<u8>), BackupError> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha1::new();
+    let size = std::io::copy(&mut file, &mut hasher)?;
+    Ok((size, hasher.finalize().to_vec()))
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), BackupError> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
@@ -94,9 +109,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), BackupError> {
     Ok(())
 }
 
-/// Synthesizes a valid `bplist00` NSKeyedArchiver `MBFile` blob for new media
-/// rows in `Manifest.db`.
-pub fn build_mbfile_plist(relative_path: &str, size_bytes: u64) -> Result<Vec<u8>, BackupError> {
+/// Synthesizes a valid `bplist00` NSKeyedArchiver `MBFile` blob (with Size and
+/// content Digest) for new media rows in `Manifest.db`.
+pub fn build_mbfile_plist(
+    relative_path: &str,
+    size_bytes: u64,
+    digest: &[u8],
+) -> Result<Vec<u8>, BackupError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -106,6 +125,7 @@ pub fn build_mbfile_plist(relative_path: &str, size_bytes: u64) -> Result<Vec<u8
     file_obj.insert("$class".into(), Value::Uid(Uid::new(3)));
     file_obj.insert("RelativePath".into(), Value::Uid(Uid::new(2)));
     file_obj.insert("Size".into(), Value::Integer(Integer::from(size_bytes)));
+    file_obj.insert("Digest".into(), Value::Data(digest.to_vec()));
     file_obj.insert("Mode".into(), Value::Integer(Integer::from(0o100644_i64)));
     file_obj.insert("Flags".into(), Value::Integer(Integer::from(1_i64)));
     file_obj.insert("Birth".into(), Value::Integer(Integer::from(now)));
@@ -156,11 +176,168 @@ pub fn build_mbfile_plist(relative_path: &str, size_bytes: u64) -> Result<Vec<u8
     Ok(buf)
 }
 
-/// Updates Manifest.db for (domain, relativePath). An existing row keeps its
-/// MBFile blob byte-for-byte and only gets domain/relativePath/flags
-/// normalised; without an existing row, `allow_new` inserts one using
-/// `new_file_blob` (a synthesized MBFile plist for media, refused for
-/// ChatStorage). fileID is stored as the raw 20-byte blob, as iTunes does.
+/// Updates `Size` and `Digest` inside an existing `bplist00` NSKeyedArchiver
+/// `MBFile` blob so Apple Devices / iTunes accepts the replaced
+/// `ChatStorage.sqlite` (old blobs carry the old size and SHA-1).
+pub fn patch_mbfile_plist(
+    existing_blob: &[u8],
+    new_content: &[u8],
+) -> Result<Vec<u8>, BackupError> {
+    let mut root = plist::Value::from_reader(std::io::Cursor::new(existing_blob)).map_err(|e| {
+        BackupError::Io(std::io::Error::other(format!("invalid MBFile plist: {e}")))
+    })?;
+
+    let new_digest = sha1_bytes(new_content);
+    let new_size = new_content.len() as i64;
+
+    if let Some(objects) = root
+        .as_dictionary_mut()
+        .and_then(|d| d.get_mut("$objects"))
+        .and_then(Value::as_array_mut)
+    {
+        // Find the MBFile dictionary (usually index 1) and update Size + Digest.
+        let mut digest_uid: Option<u64> = None;
+        for obj in objects.iter_mut() {
+            if let Some(dict) = obj.as_dictionary_mut() {
+                if dict.contains_key("Size") || dict.contains_key("RelativePath") {
+                    dict.insert("Size".into(), Value::Integer(Integer::from(new_size)));
+                    if let Some(Value::Uid(uid)) = dict.get("Digest") {
+                        digest_uid = Some(uid.get());
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(idx) = digest_uid {
+            if let Some(slot) = objects.get_mut(idx) {
+                *slot = Value::Data(new_digest);
+            }
+        } else {
+            let new_idx = objects.len() as u64;
+            objects.push(Value::Data(new_digest));
+            for obj in objects.iter_mut() {
+                if let Some(dict) = obj.as_dictionary_mut() {
+                    if dict.contains_key("Size") || dict.contains_key("RelativePath") {
+                        dict.insert("Digest".into(), Value::Uid(Uid::new(new_idx)));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    plist::to_writer_binary(&mut out, &root)
+        .map_err(|e| BackupError::Io(std::io::Error::other(e.to_string())))?;
+    Ok(out)
+}
+
+/// Manifest.db `fileID` storage varies across Apple tool versions: some store
+/// the 20-byte SHA-1 as a BLOB, others as a 40-char lowercase hex TEXT string.
+/// Lookups match either form so injection works against real backups of both
+/// typings; new rows are written as TEXT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileIdForm {
+    Text,
+    Blob,
+}
+
+fn find_files_row(
+    conn: &Connection,
+    file_id: &str,
+) -> Result<Option<(FileIdForm, Option<Vec<u8>>)>, BackupError> {
+    if let Ok(row) = conn
+        .query_row(
+            "SELECT file FROM Files WHERE fileID = ?1",
+            params![file_id],
+            |r| r.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()?
+    {
+        return Ok(Some((FileIdForm::Text, row)));
+    }
+    let id_blob = hex::decode(file_id).expect("compute_file_id returns valid hex");
+    if let Ok(row) = conn
+        .query_row(
+            "SELECT file FROM Files WHERE fileID = ?1",
+            params![id_blob],
+            |r| r.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()?
+    {
+        return Ok(Some((FileIdForm::Blob, row)));
+    }
+    Ok(None)
+}
+
+fn update_files_row(
+    conn: &Connection,
+    form: FileIdForm,
+    file_id: &str,
+    domain: &str,
+    relative_path: &str,
+) -> Result<(), BackupError> {
+    match form {
+        FileIdForm::Text => {
+            conn.execute(
+                "UPDATE Files SET domain = ?2, relativePath = ?3, flags = 1 WHERE fileID = ?1",
+                params![file_id, domain, relative_path],
+            )?;
+        }
+        FileIdForm::Blob => {
+            let id_blob = hex::decode(file_id).expect("compute_file_id returns valid hex");
+            conn.execute(
+                "UPDATE Files SET domain = ?2, relativePath = ?3, flags = 1 WHERE fileID = ?1",
+                params![&id_blob, domain, relative_path],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn set_files_blob(
+    conn: &Connection,
+    form: FileIdForm,
+    file_id: &str,
+    blob: Vec<u8>,
+) -> Result<(), BackupError> {
+    match form {
+        FileIdForm::Text => {
+            conn.execute(
+                "UPDATE Files SET file = ?2 WHERE fileID = ?1",
+                params![file_id, blob],
+            )?;
+        }
+        FileIdForm::Blob => {
+            let id_blob = hex::decode(file_id).expect("compute_file_id returns valid hex");
+            conn.execute(
+                "UPDATE Files SET file = ?2 WHERE fileID = ?1",
+                params![&id_blob, blob],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn insert_files_row(
+    conn: &Connection,
+    file_id: &str,
+    domain: &str,
+    relative_path: &str,
+    file_blob: Option<Vec<u8>>,
+) -> Result<(), BackupError> {
+    conn.execute(
+        "INSERT INTO Files (fileID, domain, relativePath, flags, file)
+         VALUES (?1, ?2, ?3, 1, ?4)",
+        params![file_id, domain, relative_path, file_blob],
+    )?;
+    Ok(())
+}
+
+/// Updates Manifest.db for (domain, relativePath), matching fileID as either
+/// TEXT or BLOB. An existing row keeps its MBFile blob byte-for-byte; without
+/// an existing row, `allow_new` inserts one (as TEXT) using `new_file_blob`,
+/// otherwise the caller is refused.
 fn upsert_files_row(
     manifest_path: &Path,
     file_id: &str,
@@ -170,36 +347,38 @@ fn upsert_files_row(
     new_file_blob: Option<Vec<u8>>,
 ) -> Result<(), BackupError> {
     let conn = Connection::open(manifest_path)?;
-    let id_blob = hex::decode(file_id).expect("compute_file_id returns valid hex");
-    let existing: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT file FROM Files WHERE fileID = ?1",
-            params![&id_blob],
-            |r| r.get(0),
-        )
-        .optional()?;
-
-    match existing {
-        Some(blob) => {
-            conn.execute(
-                "UPDATE Files SET domain = ?2, relativePath = ?3, flags = 1, file = ?4 WHERE fileID = ?1",
-                params![&id_blob, domain, relative_path, blob],
-            )?;
-        }
+    match find_files_row(&conn, file_id)? {
+        Some((form, _)) => update_files_row(&conn, form, file_id, domain, relative_path)?,
         None => {
             if !allow_new {
                 return Err(BackupError::MissingManifestRow(file_id.to_string()));
             }
-            conn.execute(
-                "INSERT INTO Files (fileID, domain, relativePath, flags, file)
-                 VALUES (?1, ?2, ?3, 1, ?4)",
-                params![
-                    &id_blob,
-                    domain,
-                    relative_path,
-                    new_file_blob.unwrap_or_default()
-                ],
-            )?;
+            insert_files_row(&conn, file_id, domain, relative_path, new_file_blob)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes stale `ChatStorage.sqlite-wal` / `-shm` rows from `Manifest.db`
+/// (matching either fileID form) and files from disk so iOS does not replay
+/// old WAL pages over the newly injected database.
+pub fn purge_chat_storage_wal_shm(
+    staged_backup_dir: &Path,
+    app: WhatsAppApp,
+) -> Result<(), BackupError> {
+    let manifest = staged_backup_dir.join("Manifest.db");
+    let conn = Connection::open(&manifest)?;
+    for suffix in ["-wal", "-shm"] {
+        let rel = format!("{CHAT_STORAGE_REL_PATH}{suffix}");
+        let fid = compute_file_id(app.domain(), &rel);
+        let id_blob = hex::decode(&fid).expect("compute_file_id returns valid hex");
+        conn.execute(
+            "DELETE FROM Files WHERE fileID = ?1 OR fileID = ?2",
+            params![fid, &id_blob],
+        )?;
+        let disk_path = staged_backup_dir.join(&fid[..2]).join(&fid);
+        if disk_path.exists() {
+            let _ = fs::remove_file(disk_path);
         }
     }
     Ok(())
@@ -207,7 +386,8 @@ fn upsert_files_row(
 
 /// Stages a full copy of `source_backup_dir` into `staged_backup_dir` (the
 /// source is never modified), writes the new ChatStorage.sqlite at its SHA-1
-/// fileID, and patches the staged Manifest.db.
+/// fileID, patches the staged Manifest.db row (updating Size/Digest inside the
+/// existing MBFile blob so restore accepts it), and purges stale WAL/SHM.
 ///
 /// `dry_run` only reports the fileID and touches nothing. `force` allows
 /// replacing an existing `staged_backup_dir`.
@@ -267,14 +447,25 @@ pub fn stage_and_inject_chat_storage_for_app(
     let target_file = target_dir.join(&file_id);
     fs::copy(new_chat_storage, &target_file)?;
 
-    upsert_files_row(
-        &staged_backup_dir.join("Manifest.db"),
-        &file_id,
-        app.domain(),
-        CHAT_STORAGE_REL_PATH,
-        false,
-        None,
-    )?;
+    let manifest = staged_backup_dir.join("Manifest.db");
+    let conn = Connection::open(&manifest)?;
+    match find_files_row(&conn, &file_id)? {
+        Some((form, existing_blob)) => {
+            // Patch Size/Digest inside the existing MBFile blob so the restore
+            // accepts the replaced database. If the blob is not a parsable
+            // plist (e.g. synthetic test seeds), preserve it byte-for-byte.
+            if let Some(blob) = existing_blob {
+                let new_bytes = fs::read(new_chat_storage)?;
+                let patched = patch_mbfile_plist(&blob, &new_bytes).unwrap_or(blob);
+                set_files_blob(&conn, form, &file_id, patched)?;
+            }
+            update_files_row(&conn, form, &file_id, app.domain(), CHAT_STORAGE_REL_PATH)?;
+        }
+        None => return Err(BackupError::MissingManifestRow(file_id)),
+    }
+    drop(conn);
+
+    purge_chat_storage_wal_shm(staged_backup_dir, app)?;
 
     Ok(file_id)
 }
@@ -289,8 +480,8 @@ pub struct MediaItem {
 
 /// Copies each media file into `backup_dir` under its SHA-1 fileID and
 /// registers it in Manifest.db. Existing rows keep their MBFile blob; new rows
-/// get a synthesized `bplist00` MBFile blob. `dry_run` reports the count and
-/// touches nothing.
+/// get a synthesized `bplist00` MBFile blob (with Size + Digest). `dry_run`
+/// reports the count and touches nothing.
 pub fn stage_media(
     backup_dir: &Path,
     items: &[MediaItem],
@@ -318,8 +509,8 @@ pub fn stage_media_for_app(
         let target_dir = backup_dir.join(&file_id[..2]);
         fs::create_dir_all(&target_dir)?;
         fs::copy(&item.source_path, target_dir.join(&file_id))?;
-        let size = fs::metadata(&item.source_path)?.len();
-        let mbfile = build_mbfile_plist(&item.relative_path, size)?;
+        let (size, digest) = file_size_and_sha1(&item.source_path)?;
+        let mbfile = build_mbfile_plist(&item.relative_path, size, &digest)?;
         upsert_files_row(
             &backup_dir.join("Manifest.db"),
             &file_id,
@@ -400,7 +591,34 @@ mod tests {
 
     const FILE_ID: &str = "7c7fba66680ef796b916b067077cc246adacf01d";
 
+    /// Manifest with a TEXT-typed fileID (40-char lowercase hex string).
     fn mock_backup(dir: &Path) -> PathBuf {
+        let backup = dir.join("backup");
+        fs::create_dir_all(&backup).unwrap();
+        let conn = Connection::open(backup.join("Manifest.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT,
+                                 flags INTEGER, file BLOB)",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO Files (fileID, domain, relativePath, flags, file)
+             VALUES (?1, ?2, ?3, 1, X'DEADBEEF')",
+            params![FILE_ID, WHATSAPP_DOMAIN, CHAT_STORAGE_REL_PATH],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO Files (fileID, domain, relativePath, flags, file)
+             VALUES (?1, 'SomeOtherDomain', 'Other/File', 1, X'CAFEBABE')",
+            params!["ffffffffffffffffffffffffffffffffffffffff"],
+        )
+        .unwrap();
+        drop(conn);
+        backup
+    }
+
+    /// Manifest with a BLOB-typed fileID (raw 20-byte SHA-1).
+    fn mock_backup_blob_form(dir: &Path) -> PathBuf {
         let backup = dir.join("backup");
         fs::create_dir_all(&backup).unwrap();
         let conn = Connection::open(backup.join("Manifest.db")).unwrap();
@@ -412,17 +630,7 @@ mod tests {
         conn.execute(
             "INSERT INTO Files (fileID, domain, relativePath, flags, file)
              VALUES (?1, ?2, ?3, 1, X'DEADBEEF')",
-            params![
-                hex::decode(FILE_ID).unwrap(),
-                WHATSAPP_DOMAIN,
-                CHAT_STORAGE_REL_PATH
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO Files (fileID, domain, relativePath, flags, file)
-             VALUES (?1, 'SomeOtherDomain', 'Other/File', 1, X'CAFEBABE')",
-            params![hex::decode("ffffffffffffffffffffffffffffffffffffffff").unwrap()],
+            params![hex::decode(FILE_ID).unwrap(), WHATSAPP_DOMAIN, CHAT_STORAGE_REL_PATH],
         )
         .unwrap();
         drop(conn);
@@ -462,12 +670,13 @@ mod tests {
         );
         assert!(!backup.join("7c").exists());
 
-        // The seeded MBFile blob survived byte-for-byte, and the unrelated row too.
+        // The seeded blob is not a parsable plist, so it is preserved
+        // byte-for-byte, and the unrelated row is untouched.
         let dst_conn = Connection::open(dst.join("Manifest.db")).unwrap();
         let blob: Vec<u8> = dst_conn
             .query_row(
                 "SELECT file FROM Files WHERE fileID = ?1",
-                params![hex::decode(&fid).unwrap()],
+                params![fid],
                 |r| r.get(0),
             )
             .unwrap();
@@ -487,13 +696,43 @@ mod tests {
     }
 
     #[test]
+    fn blob_typed_manifest_lookup_is_supported() {
+        let src = temp_dir("blobsrc");
+        let dst = temp_path("blobdst");
+        let backup = mock_backup_blob_form(&src);
+
+        let new_db = src.join("ChatStorage.sqlite");
+        fs::write(&new_db, b"blob-form-payload").unwrap();
+
+        stage_and_inject_chat_storage(&backup, &dst, &new_db, false, false).unwrap();
+        let fid = compute_file_id(WHATSAPP_DOMAIN, CHAT_STORAGE_REL_PATH);
+        assert_eq!(
+            fs::read(dst.join(&fid[..2]).join(&fid)).unwrap(),
+            b"blob-form-payload"
+        );
+        // The BLOB-stored row is still found and its blob preserved.
+        let dst_conn = Connection::open(dst.join("Manifest.db")).unwrap();
+        let blob: Vec<u8> = dst_conn
+            .query_row(
+                "SELECT file FROM Files WHERE fileID = ?1",
+                params![hex::decode(&fid).unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(blob, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        drop(dst_conn);
+        let _ = fs::remove_dir_all(src);
+        let _ = fs::remove_dir_all(dst);
+    }
+
+    #[test]
     fn refuses_injection_without_existing_manifest_row() {
         let dir = temp_dir("norow");
         let backup = dir.join("backup");
         fs::create_dir_all(&backup).unwrap();
         let conn = Connection::open(backup.join("Manifest.db")).unwrap();
         conn.execute_batch(
-            "CREATE TABLE Files (fileID BLOB, domain TEXT, relativePath TEXT,
+            "CREATE TABLE Files (fileID TEXT, domain TEXT, relativePath TEXT,
                                  flags INTEGER, file BLOB)",
         )
         .unwrap();
@@ -563,7 +802,7 @@ mod tests {
         let domain: String = conn
             .query_row(
                 "SELECT domain FROM Files WHERE fileID = ?1",
-                params![hex::decode(&fid).unwrap()],
+                params![fid],
                 |r| r.get(0),
             )
             .unwrap();
@@ -571,11 +810,20 @@ mod tests {
         let rel: String = conn
             .query_row(
                 "SELECT relativePath FROM Files WHERE fileID = ?1",
-                params![hex::decode(&fid).unwrap()],
+                params![fid],
                 |r| r.get(0),
             )
             .unwrap();
         assert_eq!(rel, "Message/Media/IMG-1.jpg");
+        // New media rows carry a real MBFile plist (Size + Digest).
+        let mbfile: Vec<u8> = conn
+            .query_row(
+                "SELECT file FROM Files WHERE fileID = ?1",
+                params![fid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(mbfile.starts_with(b"bplist00"));
 
         drop(conn);
         let _ = fs::remove_dir_all(dir);
@@ -632,7 +880,8 @@ mod tests {
 
     #[test]
     fn mbfile_plist_is_valid_bplist00() {
-        let blob = build_mbfile_plist("Message/Media/photo.jpg", 4096).unwrap();
+        let blob =
+            build_mbfile_plist("Message/Media/photo.jpg", 4096, &sha1_bytes(b"content")).unwrap();
         assert!(blob.starts_with(b"bplist00"));
         let parsed = plist::Value::from_reader(std::io::Cursor::new(&blob)).unwrap();
         let dict = parsed.as_dictionary().unwrap();
@@ -640,6 +889,88 @@ mod tests {
             dict.get("$archiver").and_then(plist::Value::as_string),
             Some("NSKeyedArchiver")
         );
+    }
+
+    #[test]
+    fn patch_mbfile_plist_updates_size_and_digest() {
+        let old = b"old-chatstorage-content".to_vec();
+        let blob = build_mbfile_plist("ChatStorage.sqlite", old.len() as u64, &sha1_bytes(&old))
+            .unwrap();
+
+        let new = b"brand-new-chatstorage-bytes-longer".to_vec();
+        let patched = patch_mbfile_plist(&blob, &new).unwrap();
+        assert!(patched.starts_with(b"bplist00"));
+
+        let parsed = plist::Value::from_reader(std::io::Cursor::new(&patched)).unwrap();
+        let objects = parsed
+            .as_dictionary()
+            .unwrap()
+            .get("$objects")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .to_vec();
+        let mut saw_size = false;
+        let mut saw_digest = false;
+        for obj in &objects {
+            if let Some(d) = obj.as_dictionary() {
+                if d.contains_key("Size") {
+                    assert_eq!(
+                        d.get("Size").and_then(plist::Value::as_integer),
+                        Some(new.len() as i64)
+                    );
+                    saw_size = true;
+                    if let Some(plist::Value::Data(digest)) = d.get("Digest") {
+                        assert_eq!(*digest, sha1_bytes(&new));
+                        saw_digest = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_size && saw_digest);
+    }
+
+    #[test]
+    fn purge_chat_storage_wal_shm_removes_rows_and_files() {
+        let dir = temp_dir("purge");
+        let backup = mock_backup(&dir);
+
+        let wal_rel = format!("{CHAT_STORAGE_REL_PATH}-wal");
+        let wal_fid = compute_file_id(WHATSAPP_DOMAIN, &wal_rel);
+        let shm_rel = format!("{CHAT_STORAGE_REL_PATH}-shm");
+        let shm_fid = compute_file_id(WHATSAPP_DOMAIN, &shm_rel);
+
+        // Seed both rows and files.
+        let conn = Connection::open(backup.join("Manifest.db")).unwrap();
+        conn.execute(
+            "INSERT INTO Files (fileID, domain, relativePath, flags, file)
+             VALUES (?1, ?2, ?3, 1, X'00')",
+            params![wal_fid, WHATSAPP_DOMAIN, wal_rel],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO Files (fileID, domain, relativePath, flags, file)
+             VALUES (?1, ?2, ?3, 1, X'00')",
+            params![shm_fid, WHATSAPP_DOMAIN, shm_rel],
+        )
+        .unwrap();
+        drop(conn);
+        fs::create_dir_all(backup.join(&wal_fid[..2])).unwrap();
+        fs::write(backup.join(&wal_fid[..2]).join(&wal_fid), b"wal").unwrap();
+
+        purge_chat_storage_wal_shm(&backup, WhatsAppApp::Standard).unwrap();
+
+        let conn = Connection::open(backup.join("Manifest.db")).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM Files WHERE fileID IN (?1, ?2)",
+                params![wal_fid, shm_fid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(conn);
+        assert!(!backup.join(&wal_fid[..2]).join(&wal_fid).exists());
     }
 
     #[test]

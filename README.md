@@ -33,7 +33,7 @@
 - **CoreData Template Merging (`wag2i-schema`):** Converts Android `msgstore.db` (`chat`, `jid`, `message`, `message_media`, `message_quoted`, `message_add_on_reaction`, `jid_map`) into your iPhone's real `ChatStorage.sqlite` template — preserving `Z_METADATA`, `Z_MODELCACHE`, and updating `Z_PRIMARYKEY.Z_MAX`, `Z_ENT`, `Z_OPT`, `ZMESSAGECOUNTER`, `ZLASTMESSAGEDATE`, and `ZLASTMESSAGE`.
 - **Parity Support:** Replies/quotes (`ZPARENTMESSAGE`), emoji reactions (`ZREACTIONTEXT`), `@lid` → phone JID resolution, media linking (`ZWAMEDIAITEM`), and **WhatsApp Business** (`--business` / `WhatsAppSMB`).
 - **Safe iOS Backup Injection (`wag2i-iosbackup`):** Staged copy by default (never mutates `%APPDATA%\Apple Computer\MobileSync\Backup` in place without `--force`), raw 20-byte SHA-1 `fileID` lookups, byte-for-byte preservation of existing `MBFile` blobs, and valid `bplist00` `NSKeyedArchiver` `MBFile` synthesis for newly injected media.
-- **Google Drive `appDataFolder` Pull (`wag2i-gdrive`):** Pulls backups directly via Bearer token (`WAG2I_GDRIVE_TOKEN`) or Android `gpsoauth` master-token exchange (`WAG2I_MASTER_TOKEN`), with MD5 verification and resume-skip.
+- **Google Drive `appDataFolder` Pull (`wag2i-gdrive`):** Pulls backups via WhatsApp's dedicated backup API (`backup.googleapis.com/v1/clients/wa/backups`) using a Bearer token (`WAG2I_GDRIVE_TOKEN`) or Android `gpsoauth` master-token exchange (`WAG2I_MASTER_TOKEN`), with pagination, MD5 verification (base64 or hex) and resume-skip.
 - **Built-in Verifier (`wag2i verify`):** Runs `decrypt → template convert → staged inject` in one non-destructive command.
 
 ## Architecture
@@ -145,7 +145,7 @@ WhatsApp stores Android backups in Google Drive's hidden `appDataFolder`. `wag2i
 
 - **Non-destructive by default:** `wag2i inject` refuses to mutate an existing backup in place unless `--force` is explicitly passed. Always use `--out-backup`.
 - **Dry-run purity:** `--dry-run` across `pull`, `convert`, `inject`, and `verify` performs zero destination writes.
-- **Valid `Manifest.db` metadata:** Existing `MBFile` blobs are preserved byte-for-byte; newly added media rows receive valid `bplist00` `NSKeyedArchiver` `MBFile` plists.
+- **Valid `Manifest.db` metadata:** `fileID` rows are matched as either 40-char hex TEXT or raw 20-byte BLOB (both typings occur in real Apple backups); existing `MBFile` blobs have their `Size`/`Digest` patched so restore accepts the replaced database; stale `ChatStorage.sqlite-wal`/`-shm` rows and files are purged so iOS cannot replay old WAL pages; newly added media rows receive valid `bplist00` `NSKeyedArchiver` `MBFile` plists.
 
 ## Development & CI
 

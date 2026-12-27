@@ -138,11 +138,11 @@ pub fn pull_backup_with_transport<T: DriveTransport>(
     })
 }
 
-pub const DEFAULT_DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
+pub const DEFAULT_WA_BACKUP_API_BASE: &str = "https://backup.googleapis.com/v1";
 
-/// Real Google Drive v3 transport: lists and downloads files from the
-/// `appDataFolder` space using a Bearer access token. `base_url` is
-/// configurable so tests can point it at a local HTTP server.
+/// Real WhatsApp Android backups live behind WhatsApp's dedicated backup API
+/// (`backup.googleapis.com/v1/clients/wa/backups`), not the generic Drive v3
+/// `files` endpoint, which returns 403/empty for appDataFolder-scoped tokens.
 #[derive(Debug, Clone)]
 pub struct HttpDriveTransport {
     pub base_url: String,
@@ -151,7 +151,7 @@ pub struct HttpDriveTransport {
 
 impl Default for HttpDriveTransport {
     fn default() -> Self {
-        Self::new(DEFAULT_DRIVE_API_BASE)
+        Self::new(DEFAULT_WA_BACKUP_API_BASE)
     }
 }
 
@@ -165,54 +165,108 @@ impl HttpDriveTransport {
 }
 
 #[derive(Deserialize)]
-struct DriveListResponse {
+struct WaBackupsResponse {
     #[serde(default)]
-    files: Vec<DriveFileItem>,
+    backups: Vec<WaBackupMeta>,
 }
 
 #[derive(Deserialize)]
-struct DriveFileItem {
-    id: String,
-    name: String,
+struct WaBackupMeta {
+    name: String, // e.g. "clients/wa/backups/15551234567"
+}
+
+#[derive(Deserialize)]
+struct WaFilesResponse {
     #[serde(default)]
-    size: Option<String>,
-    #[serde(rename = "md5Checksum", default)]
-    md5_checksum: Option<String>,
+    files: Vec<WaFileItem>,
+    #[serde(rename = "nextPageToken", default)]
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WaFileItem {
+    name: String, // e.g. "clients/wa/backups/15551234567/files/Databases/msgstore.db.crypt15"
+    #[serde(rename = "sizeBytes", default)]
+    size_bytes: Option<String>,
+    #[serde(rename = "md5Hash", default)]
+    md5_hash: Option<String>, // base64-encoded MD5 in backup.googleapis.com
+}
+
+/// backup.googleapis.com returns MD5 hashes base64-encoded; accept hex too.
+fn normalize_md5(raw: &str) -> Result<String, GDriveError> {
+    let raw = raw.trim();
+    if raw.len() == 32 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(raw.to_lowercase());
+    }
+    use base64::Engine as _;
+    for engine in [
+        base64::engine::general_purpose::STANDARD,
+        base64::engine::general_purpose::URL_SAFE,
+    ] {
+        if let Ok(bytes) = engine.decode(raw) {
+            if bytes.len() == 16 {
+                return Ok(hex::encode(bytes));
+            }
+        }
+    }
+    Err(GDriveError::Transport(format!(
+        "unrecognised md5 hash format: {raw}"
+    )))
 }
 
 impl DriveTransport for HttpDriveTransport {
     fn list_entries(&self, token: &str) -> Result<Vec<DriveBackupEntry>, GDriveError> {
-        let url = format!(
-            "{}/files?spaces=appDataFolder&fields=files(id,name,size,md5Checksum)&pageSize=1000",
-            self.base_url
-        );
+        let auth = format!("Bearer {token}");
+        let backups_url = format!("{}/clients/wa/backups", self.base_url);
         let resp = self
             .agent
-            .get(&url)
-            .set("Authorization", &format!("Bearer {token}"))
+            .get(&backups_url)
+            .set("Authorization", &auth)
             .call()
-            .map_err(|e| GDriveError::Transport(format!("list_entries HTTP error: {e}")))?;
-
-        let body: DriveListResponse = resp
+            .map_err(|e| GDriveError::Transport(format!("list_backups HTTP error: {e}")))?;
+        let backups: WaBackupsResponse = resp
             .into_json()
-            .map_err(|e| GDriveError::Transport(format!("invalid Drive list JSON: {e}")))?;
+            .map_err(|e| GDriveError::Transport(format!("invalid backups JSON: {e}")))?;
+        let Some(backup) = backups.backups.into_iter().next() else {
+            return Ok(Vec::new());
+        };
 
         let mut entries = Vec::new();
-        for f in body.files {
-            let Some(md5_hex) = f.md5_checksum.filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let size_bytes = f
-                .size
-                .as_deref()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            entries.push(DriveBackupEntry {
-                id: f.id,
-                name: f.name,
-                size_bytes,
-                md5_hex,
-            });
+        let mut page_token: Option<String> = None;
+        loop {
+            let mut url = format!("{}/{}/files?pageSize=1000", self.base_url, backup.name);
+            if let Some(t) = &page_token {
+                url.push_str("&pageToken=");
+                url.push_str(t);
+            }
+            let resp = self
+                .agent
+                .get(&url)
+                .set("Authorization", &auth)
+                .call()
+                .map_err(|e| GDriveError::Transport(format!("list_files HTTP error: {e}")))?;
+            let page: WaFilesResponse = resp
+                .into_json()
+                .map_err(|e| GDriveError::Transport(format!("invalid files JSON: {e}")))?;
+
+            for f in page.files {
+                let Some(md5_raw) = f.md5_hash.filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let md5_hex = normalize_md5(&md5_raw)?;
+                let file_name = f.name.rsplit('/').next().unwrap_or(&f.name).to_string();
+                entries.push(DriveBackupEntry {
+                    id: f.name,
+                    name: file_name,
+                    size_bytes: f.size_bytes.and_then(|s| s.parse().ok()).unwrap_or(0),
+                    md5_hex,
+                });
+            }
+
+            match page.next_page_token {
+                Some(t) => page_token = Some(t),
+                None => break,
+            }
         }
         Ok(entries)
     }
@@ -222,7 +276,7 @@ impl DriveTransport for HttpDriveTransport {
         token: &str,
         entry: &DriveBackupEntry,
     ) -> Result<Vec<u8>, GDriveError> {
-        let url = format!("{}/files/{}?alt=media", self.base_url, entry.id);
+        let url = format!("{}/{}?alt=media", self.base_url, entry.id);
         let resp = self
             .agent
             .get(&url)
@@ -445,11 +499,12 @@ mod tests {
         use std::thread;
 
         let payload = b"crypt15-http-payload".to_vec();
-        let expected_md5 = md5_hex(&payload);
-        let list_json = format!(
-            r#"{{"files":[{{"id":"file123","name":"msgstore.db.crypt15","size":"{}","md5Checksum":"{}"}}]}}"#,
+        let expected_md5_b64 = base64::engine::general_purpose::STANDARD.encode(Md5::digest(&payload));
+        let backups_json = r#"{"backups":[{"name":"clients/wa/backups/15551234567"}]}"#;
+        let files_json = format!(
+            r#"{{"files":[{{"name":"clients/wa/backups/15551234567/files/Databases/msgstore.db.crypt15","sizeBytes":"{}","md5Hash":"{}"}}]}}"#,
             payload.len(),
-            expected_md5
+            expected_md5_b64
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -457,7 +512,7 @@ mod tests {
 
         let server_payload = payload.clone();
         let handle = thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req_line = String::new();
@@ -469,21 +524,34 @@ mod tests {
                         break;
                     }
                 }
-                if req_line.starts_with("GET /files/file123") {
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        server_payload.len()
-                    );
-                    stream.write_all(header.as_bytes()).unwrap();
-                    stream.write_all(&server_payload).unwrap();
-                } else {
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        list_json.len()
-                    );
-                    stream.write_all(header.as_bytes()).unwrap();
-                    stream.write_all(list_json.as_bytes()).unwrap();
-                }
+                let (header, body): (String, Vec<u8>) =
+                    if req_line.starts_with("GET /clients/wa/backups HTTP") {
+                        (
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                backups_json.len()
+                            ),
+                            backups_json.as_bytes().to_vec(),
+                        )
+                    } else if req_line.contains("/files?") {
+                        (
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                files_json.len()
+                            ),
+                            files_json.as_bytes().to_vec(),
+                        )
+                    } else {
+                        (
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                server_payload.len()
+                            ),
+                            server_payload.clone(),
+                        )
+                    };
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&body).unwrap();
             }
         });
 
