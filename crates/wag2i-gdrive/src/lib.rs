@@ -499,7 +499,8 @@ mod tests {
         use std::thread;
 
         let payload = b"crypt15-http-payload".to_vec();
-        let expected_md5_b64 = base64::engine::general_purpose::STANDARD.encode(Md5::digest(&payload));
+        let expected_md5_b64 =
+            base64::engine::general_purpose::STANDARD.encode(Md5::digest(&payload));
         let backups_json = r#"{"backups":[{"name":"clients/wa/backups/15551234567"}]}"#;
         let files_json = format!(
             r#"{{"files":[{{"name":"clients/wa/backups/15551234567/files/Databases/msgstore.db.crypt15","sizeBytes":"{}","md5Hash":"{}"}}]}}"#,
@@ -524,32 +525,33 @@ mod tests {
                         break;
                     }
                 }
-                let (header, body): (String, Vec<u8>) =
-                    if req_line.starts_with("GET /clients/wa/backups HTTP") {
-                        (
+                let (header, body): (String, Vec<u8>) = if req_line
+                    .starts_with("GET /clients/wa/backups HTTP")
+                {
+                    (
                             format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 backups_json.len()
                             ),
                             backups_json.as_bytes().to_vec(),
                         )
-                    } else if req_line.contains("/files?") {
-                        (
+                } else if req_line.contains("/files?") {
+                    (
                             format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 files_json.len()
                             ),
                             files_json.as_bytes().to_vec(),
                         )
-                    } else {
-                        (
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                server_payload.len()
-                            ),
-                            server_payload.clone(),
-                        )
-                    };
+                } else {
+                    (
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            server_payload.len()
+                        ),
+                        server_payload.clone(),
+                    )
+                };
                 stream.write_all(header.as_bytes()).unwrap();
                 stream.write_all(&body).unwrap();
             }
