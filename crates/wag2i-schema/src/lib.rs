@@ -455,10 +455,8 @@ pub fn convert_msgstore_to_ios(
                     *sort
                 ],
             )?;
-            if let Some(kid) = key_id {
-                if !kid.is_empty() {
-                    message_pks.insert(kid.clone(), tx.last_insert_rowid());
-                }
+            if !key_id.is_empty() {
+                message_pks.insert(key_id.clone(), tx.last_insert_rowid());
             }
         }
 
