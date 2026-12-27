@@ -205,13 +205,13 @@ pub fn patch_mbfile_plist(
         .and_then(Value::as_array_mut)
     {
         // Find the MBFile dictionary (usually index 1) and update Size + Digest.
-        let mut digest_uid: Option<u64> = None;
+        let mut digest_uid: Option<usize> = None;
         for obj in objects.iter_mut() {
             if let Some(dict) = obj.as_dictionary_mut() {
                 if dict.contains_key("Size") || dict.contains_key("RelativePath") {
                     dict.insert("Size".into(), Value::Integer(Integer::from(new_size)));
                     if let Some(Value::Uid(uid)) = dict.get("Digest") {
-                        digest_uid = Some(uid.get());
+                        digest_uid = Some(uid.get() as usize);
                     }
                     break;
                 }
