@@ -126,9 +126,7 @@ fn main() -> Result<()> {
                     );
                 } else {
                     let staged = wag2i_iosbackup::stage_media(&out_backup, &items, false)?;
-                    println!(
-                        "[INJECTED] Staged {staged} media item(s) ({unresolved} unresolved)"
-                    );
+                    println!("[INJECTED] Staged {staged} media item(s) ({unresolved} unresolved)");
                 }
             }
         }

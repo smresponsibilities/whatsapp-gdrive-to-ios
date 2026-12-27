@@ -167,9 +167,7 @@ pub fn convert_msgstore_to_ios(
              WHERE mm.file_path IS NOT NULL"
         ))?;
         media_rows = media_stmt
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
     }
 
@@ -356,11 +354,7 @@ mod tests {
             .unwrap();
         assert_eq!(media_count, 1);
         let local: String = ios
-            .query_row(
-                "SELECT ZMEDIALOCALPATH FROM ZWAMEDIAITEM",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT ZMEDIALOCALPATH FROM ZWAMEDIAITEM", [], |r| r.get(0))
             .unwrap();
         assert_eq!(local, "Message/Media/IMG-1001.jpg");
         let size: i64 = ios

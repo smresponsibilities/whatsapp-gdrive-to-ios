@@ -178,7 +178,11 @@ pub struct MediaItem {
 /// Copies each media file into `backup_dir` under its SHA-1 fileID and
 /// registers it in Manifest.db. Existing rows keep their MBFile blob; new rows
 /// get an empty blob. `dry_run` reports the count and touches nothing.
-pub fn stage_media(backup_dir: &Path, items: &[MediaItem], dry_run: bool) -> Result<usize, BackupError> {
+pub fn stage_media(
+    backup_dir: &Path,
+    items: &[MediaItem],
+    dry_run: bool,
+) -> Result<usize, BackupError> {
     if !backup_dir.join("Manifest.db").exists() {
         return Err(BackupError::MissingManifest(backup_dir.to_path_buf()));
     }
@@ -211,9 +215,8 @@ pub fn collect_media_items(
     media_dir: &Path,
 ) -> Result<(Vec<MediaItem>, usize), BackupError> {
     let conn = Connection::open(chat_storage)?;
-    let mut stmt = conn.prepare(
-        "SELECT ZMEDIALOCALPATH FROM ZWAMEDIAITEM WHERE ZMEDIALOCALPATH IS NOT NULL",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT ZMEDIALOCALPATH FROM ZWAMEDIAITEM WHERE ZMEDIALOCALPATH IS NOT NULL")?;
     let paths: Vec<String> = stmt
         .query_map([], |row| row.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -471,7 +474,10 @@ mod tests {
 
         let fid = compute_file_id(WHATSAPP_DOMAIN, "Message/Media/x.jpg");
         assert!(!backup.join(&fid[..2]).exists());
-        assert_eq!(fs::read(backup.join("Manifest.db")).unwrap(), manifest_before);
+        assert_eq!(
+            fs::read(backup.join("Manifest.db")).unwrap(),
+            manifest_before
+        );
     }
 
     #[test]
