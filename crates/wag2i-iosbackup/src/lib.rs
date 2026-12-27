@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest as _, Sha1};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write as _;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -90,7 +90,16 @@ pub fn sha1_bytes(data: &[u8]) -> Vec<u8> {
 pub fn file_size_and_sha1(path: &Path) -> Result<(u64, Vec<u8>), BackupError> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha1::new();
-    let size = std::io::copy(&mut file, &mut hasher)?;
+    let mut buf = [0u8; 65536];
+    let mut size: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
     Ok((size, hasher.finalize().to_vec()))
 }
 
@@ -246,7 +255,7 @@ fn find_files_row(
     conn: &Connection,
     file_id: &str,
 ) -> Result<Option<(FileIdForm, Option<Vec<u8>>)>, BackupError> {
-    if let Ok(row) = conn
+    if let Some(file_blob) = conn
         .query_row(
             "SELECT file FROM Files WHERE fileID = ?1",
             params![file_id],
@@ -254,10 +263,10 @@ fn find_files_row(
         )
         .optional()?
     {
-        return Ok(Some((FileIdForm::Text, row)));
+        return Ok(Some((FileIdForm::Text, file_blob)));
     }
     let id_blob = hex::decode(file_id).expect("compute_file_id returns valid hex");
-    if let Ok(row) = conn
+    if let Some(file_blob) = conn
         .query_row(
             "SELECT file FROM Files WHERE fileID = ?1",
             params![id_blob],
@@ -265,7 +274,7 @@ fn find_files_row(
         )
         .optional()?
     {
-        return Ok(Some((FileIdForm::Blob, row)));
+        return Ok(Some((FileIdForm::Blob, file_blob)));
     }
     Ok(None)
 }
@@ -920,7 +929,7 @@ mod tests {
             if let Some(d) = obj.as_dictionary() {
                 if d.contains_key("Size") {
                     assert_eq!(
-                        d.get("Size").and_then(plist::Value::as_integer),
+                        d.get("Size").and_then(plist::Value::as_signed_integer),
                         Some(new.len() as i64)
                     );
                     saw_size = true;
