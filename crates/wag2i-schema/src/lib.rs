@@ -779,7 +779,8 @@ mod tests {
         .unwrap();
         drop(tpl);
 
-        let report = convert_msgstore_with_template(&src_path, Some(&tpl_path), &out_path, false).unwrap();
+        let report =
+            convert_msgstore_with_template(&src_path, Some(&tpl_path), &out_path, false).unwrap();
         assert_eq!(report.chats_migrated, 1);
         assert_eq!(report.messages_migrated, 1);
 
@@ -795,11 +796,9 @@ mod tests {
             )
             .unwrap();
         let last_msg: i64 = out
-            .query_row(
-                "SELECT ZLASTMESSAGE FROM ZWACHATSESSION LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
+            .query_row("SELECT ZLASTMESSAGE FROM ZWACHATSESSION LIMIT 1", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(ent, 2);
         assert_eq!(cnt, 1);
