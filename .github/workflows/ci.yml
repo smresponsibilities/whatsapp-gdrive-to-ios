@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feat/**"]
+  pull_request:
+    branches: ["main"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-ci:
+    name: Build, Lint & Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit & integration tests
+        run: cargo test --workspace -- --nocapture
+
+      - name: Build release binary
+        run: cargo build --release --workspace
+
+      - name: CLI smoke tests
+        shell: pwsh
+        run: |
+          $exe = ".\target\release\wag2i.exe"
+          if (-not (Test-Path $exe)) { throw "wag2i.exe missing" }
+          & $exe --help
+          & $exe doctor
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash ".\target\release\wag2i.exe" -Algorithm SHA256).Hash
+          "$hash  wag2i.exe" | Set-Content -Path ".\target\release\wag2i.exe.sha256"
+
+      - name: Upload Windows binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wag2i-windows-x64
+          path: |
+            target/release/wag2i.exe
+            target/release/wag2i.exe.sha256
+          retention-days: 14

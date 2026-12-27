@@ -1,0 +1,121 @@
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "wag2i",
+    about = "Local-first Rust CLI to transfer WhatsApp Google Drive (.crypt15) & Android backups to iOS without iCloud."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Check local environment and locate Windows iPhone backup folders.
+    Doctor,
+    /// Decrypt a WhatsApp .crypt15 backup locally using a 64-digit hex key.
+    Decrypt {
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Convert decrypted Android msgstore.db into iOS ChatStorage.sqlite.
+    Convert {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Report counts only; never creates or modifies the output file.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Inject ChatStorage.sqlite into an unencrypted local iPhone backup.
+    /// Stages a copy of the backup unless --force is passed.
+    Inject {
+        /// The iPhone backup directory (contains Manifest.db).
+        #[arg(long)]
+        backup: PathBuf,
+        /// The converted ChatStorage.sqlite to inject.
+        #[arg(long)]
+        chat_storage: PathBuf,
+        /// Stage a full copy of the backup here and patch the copy (recommended).
+        #[arg(long)]
+        out_backup: Option<PathBuf>,
+        /// Inject directly into --backup, mutating the real backup directory.
+        #[arg(long)]
+        force: bool,
+        /// Report what would happen; creates no files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Doctor => {
+            println!("wag2i doctor — checking Windows iPhone backup paths:");
+            for root in wag2i_iosbackup::default_windows_backup_roots() {
+                let status = if root.exists() { "FOUND" } else { "missing" };
+                println!("  [{status}] {}", root.display());
+            }
+            println!(
+                "Expected ChatStorage.sqlite fileID: {}",
+                wag2i_iosbackup::compute_file_id(
+                    wag2i_iosbackup::WHATSAPP_DOMAIN,
+                    wag2i_iosbackup::CHAT_STORAGE_REL_PATH
+                )
+            );
+        }
+        Commands::Decrypt { key, input, output } => {
+            let raw = fs::read(&input).with_context(|| format!("cannot read {}", input.display()))?;
+            let root_key = wag2i_crypto::parse_hex_key(&key)?;
+            let db_bytes = wag2i_crypto::decrypt_crypt15(&raw, &root_key)?;
+            fs::write(&output, &db_bytes)
+                .with_context(|| format!("cannot write {}", output.display()))?;
+            println!("Decrypted {} bytes -> {}", db_bytes.len(), output.display());
+        }
+        Commands::Convert {
+            input,
+            output,
+            dry_run,
+        } => {
+            let report =
+                wag2i_schema::convert_msgstore_to_ios(&input, &output, dry_run)
+                    .with_context(|| format!("cannot convert {}", input.display()))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Inject {
+            backup,
+            chat_storage,
+            out_backup,
+            force,
+            dry_run,
+        } => {
+            let outcome = wag2i_iosbackup::inject_chat_storage(
+                &backup,
+                &chat_storage,
+                out_backup.as_deref(),
+                force,
+                dry_run,
+            )?;
+            let mode = if dry_run { "DRY RUN" } else { "INJECTED" };
+            println!("[{mode}] fileID = {}", outcome.file_id);
+            println!(
+                "{} {}",
+                if dry_run { "Would stage into" } else { "Staged into" },
+                outcome.staged_backup.display()
+            );
+        }
+    }
+
+    Ok(())
+}

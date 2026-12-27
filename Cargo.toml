@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wag2i-crypto",
+    "crates/wag2i-schema",
+    "crates/wag2i-iosbackup",
+    "crates/wag2i-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/smresponsibilities/whatsapp-gdrive-to-ios"
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+hex = "0.4"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+aes-gcm = "0.10"
+flate2 = "1.1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+clap = { version = "4.5", features = ["derive"] }

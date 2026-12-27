@@ -1,0 +1,17 @@
+[package]
+name = "wag2i-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wag2i"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+wag2i-crypto = { path = "../wag2i-crypto" }
+wag2i-schema = { path = "../wag2i-schema" }
+wag2i-iosbackup = { path = "../wag2i-iosbackup" }

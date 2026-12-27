@@ -1,0 +1,11 @@
+[package]
+name = "wag2i-iosbackup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+rusqlite.workspace = true
+sha1.workspace = true
+hex.workspace = true
