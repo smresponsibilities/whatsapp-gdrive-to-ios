@@ -498,6 +498,8 @@ mod tests {
         use std::net::TcpListener;
         use std::thread;
 
+        use base64::Engine as _;
+
         let payload = b"crypt15-http-payload".to_vec();
         let expected_md5_b64 =
             base64::engine::general_purpose::STANDARD.encode(Md5::digest(&payload));
