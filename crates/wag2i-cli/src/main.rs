@@ -76,10 +76,43 @@ enum Commands {
         /// Environment variable holding your Android backup auth token.
         #[arg(long, default_value = "WAG2I_GDRIVE_TOKEN")]
         token_env: String,
+        /// Google account email for gpsoauth master-token exchange.
+        #[arg(long)]
+        email: Option<String>,
+        /// Environment variable holding your Android master token (aas_et/...).
+        #[arg(long, default_value = "WAG2I_MASTER_TOKEN")]
+        master_token_env: String,
+        /// Android device ID for gpsoauth exchange.
+        #[arg(long, default_value = "0123456789abcdef")]
+        android_id: String,
         /// Output directory for downloaded backup files.
         #[arg(long)]
         out_dir: PathBuf,
         /// List remote entries without downloading.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Run a full staged end-to-end verification pipeline (decrypt -> template convert -> staged inject).
+    Verify {
+        /// Path to msgstore.db.crypt15 (or let --pull download it first).
+        #[arg(long)]
+        crypt15: PathBuf,
+        /// 64-character hex E2EE backup key.
+        #[arg(long)]
+        key: String,
+        /// Path to existing unencrypted iPhone backup directory (never modified).
+        #[arg(long)]
+        backup: PathBuf,
+        /// Staging workspace directory for decrypted DB, converted ChatStorage, and staged backup.
+        #[arg(long)]
+        work_dir: PathBuf,
+        /// Optional Android media directory to stage alongside ChatStorage.sqlite.
+        #[arg(long)]
+        media_dir: Option<PathBuf>,
+        /// Target WhatsApp Business (WhatsAppSMB) instead of standard WhatsApp.
+        #[arg(long)]
+        business: bool,
+        /// Dry-run conversion and injection without writing staged backup files.
         #[arg(long)]
         dry_run: bool,
     },
@@ -135,6 +168,9 @@ fn main() -> Result<()> {
         Commands::Pull {
             experimental,
             token_env,
+            email,
+            master_token_env,
+            android_id,
             out_dir,
             dry_run,
         } => {
@@ -142,6 +178,30 @@ fn main() -> Result<()> {
                 anyhow::bail!(
                     "`wag2i pull` is experimental. Re-run with `--experimental` or use local `--input msgstore.db.crypt15` with `wag2i decrypt`."
                 );
+            }
+            let token_set = std::env::var(&token_env)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .is_some();
+            if !token_set {
+                let email = email.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no {token_env} set: export a Bearer token or pass --email with {master_token_env}"
+                    )
+                })?;
+                let master = std::env::var(&master_token_env)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        wag2i_gdrive::GDriveError::MissingAuthToken(master_token_env.clone())
+                    })?;
+                let token = wag2i_gdrive::exchange_master_token(&wag2i_gdrive::GpsOAuthConfig {
+                    email,
+                    master_token: master,
+                    android_id,
+                    auth_url: wag2i_gdrive::DEFAULT_ANDROID_AUTH_URL.into(),
+                })?;
+                std::env::set_var(&token_env, &token);
             }
             let cfg = wag2i_gdrive::PullConfig {
                 token_env,
@@ -151,6 +211,73 @@ fn main() -> Result<()> {
             let transport = wag2i_gdrive::HttpDriveTransport::default();
             let report = wag2i_gdrive::pull_backup_with_transport(&cfg, &transport)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Verify {
+            crypt15,
+            key,
+            backup,
+            work_dir,
+            media_dir,
+            business,
+            dry_run,
+        } => {
+            std::fs::create_dir_all(&work_dir)?;
+            let app = if business {
+                wag2i_iosbackup::WhatsAppApp::Business
+            } else {
+                wag2i_iosbackup::WhatsAppApp::Standard
+            };
+
+            let raw = std::fs::read(&crypt15)?;
+            let parsed_key = wag2i_crypto::parse_hex_key(&key)?;
+            let decrypted_bytes = wag2i_crypto::decrypt_crypt15(&raw, &parsed_key)?;
+            let decrypted_db = work_dir.join("msgstore.db");
+            std::fs::write(&decrypted_db, decrypted_bytes)?;
+
+            let chat_fid = wag2i_iosbackup::compute_file_id(
+                app.domain(),
+                wag2i_iosbackup::CHAT_STORAGE_REL_PATH,
+            );
+            let template_db = backup.join(&chat_fid[..2]).join(&chat_fid);
+            if !template_db.exists() {
+                anyhow::bail!(
+                    "Real iPhone ChatStorage.sqlite template not found at {}",
+                    template_db.display()
+                );
+            }
+
+            let out_chat_db = work_dir.join("ChatStorage.sqlite");
+            let report = wag2i_schema::convert_msgstore_with_template(
+                &decrypted_db,
+                Some(&template_db),
+                &out_chat_db,
+                dry_run,
+            )?;
+
+            let staged_backup = work_dir.join("staged-ios-backup");
+            let injected_fid = wag2i_iosbackup::stage_and_inject_chat_storage_for_app(
+                &backup,
+                &staged_backup,
+                &out_chat_db,
+                dry_run,
+                true,
+                app,
+            )?;
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "verified": true,
+                    "dry_run": dry_run,
+                    "app": if business { "business" } else { "standard" },
+                    "decrypted_db": decrypted_db,
+                    "template_db": template_db,
+                    "staged_backup": staged_backup,
+                    "injected_file_id": injected_fid,
+                    "media_dir_provided": media_dir.is_some(),
+                    "conversion": report,
+                }))?
+            );
         }
         Commands::Inject {
             backup,

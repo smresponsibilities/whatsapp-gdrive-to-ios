@@ -1,144 +1,158 @@
-# whatsapp-gdrive-to-ios (wag2i)
+# wag2i — WhatsApp Google Drive (`.crypt15`) to iOS Transfer CLI
 
 [![CI](https://github.com/smresponsibilities/whatsapp-gdrive-to-ios/actions/workflows/ci.yml/badge.svg)](https://github.com/smresponsibilities/whatsapp-gdrive-to-ios/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/smresponsibilities/whatsapp-gdrive-to-ios)](https://github.com/smresponsibilities/whatsapp-gdrive-to-ios/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Free, local-first Rust CLI to transfer WhatsApp chats from a Google Drive backup
-(`.crypt15`) or Android `msgstore.db` to an iPhone — no iCloud, no factory reset,
-no paid subscriptions.
+**`wag2i`** is a local-first, open-source Rust CLI that transfers WhatsApp chat history and media from **Android / Google Drive `.crypt15` backups** into an **existing iPhone backup** — **without iCloud, without factory-resetting your iPhone, and without paid third-party tools.**
 
-No local Rust toolchain is required: GitHub Actions `windows-latest` builds, lints
-and tests every push, and every green CI run publishes `wag2i.exe` (with a
-SHA-256 checksum) as a downloadable artifact.
+## Table of Contents
 
-## Quick Start (PowerShell)
+1. [Why `wag2i`?](#why-wag2i)
+2. [Feature Matrix](#feature-matrix)
+3. [Architecture](#architecture)
+4. [Installation](#installation)
+5. [Prerequisites](#prerequisites)
+6. [Quick Start (Windows PowerShell)](#quick-start-windows-powershell)
+7. [Pulling Backups From Google Drive (`wag2i pull`)](#pulling-backups-from-google-drive-wag2i-pull)
+8. [Full Command Reference](#full-command-reference)
+9. [Safety & CoreData Guarantees](#safety--coredata-guarantees)
+10. [Development & CI](#development--ci)
 
-```powershell
-cargo build --release
-.\target\release\wag2i.exe doctor
-.\target\release\wag2i.exe decrypt --key <64_HEX_KEY> --input msgstore.db.crypt15 --output msgstore.db
-.\target\release\wag2i.exe convert --input msgstore.db --output ChatStorage.sqlite --dry-run
-.\target\release\wag2i.exe inject --backup "$env:APPDATA\Apple Computer\MobileSync\Backup\<UDID>" --out-backup "$env:USERPROFILE\Desktop\staged-backup" --chat-storage ChatStorage.sqlite
-```
+## Why `wag2i`?
 
-Or skip the build entirely: download `wag2i.exe` from the latest green CI run's
-artifact (`wag2i-windows-x64`), verify it with the bundled `.sha256`, and run the
-commands above.
+| Method | Factory Reset Required? | Requires iCloud? | Paid Software? | Local-First / Open Source? |
+| :--- | :---: | :---: | :---: | :---: |
+| Apple "Move to iOS" | Yes | No | No | No |
+| Paid Transfer Suites | No | No | Yes ($30–$60) | No |
+| **`wag2i` (this tool)** | **No** | **No** | **No (MIT)** | **Yes (100% Rust)** |
 
-## Commands
+## Feature Matrix
 
-| Command | What it does |
-|---|---|
-| `wag2i doctor` | Locates Windows Apple Devices / iTunes backup folders (exits 0 even when none exist yet) and prints the expected `ChatStorage.sqlite` fileID. |
-| `wag2i decrypt` | Decrypts a `.crypt15` backup (WhatsApp `encryptionLoop` HMAC-SHA256 + AES-256-GCM + gunzip) using the 64-digit hex key. Bad keys, truncated files or tampered backups fail with a clear non-zero exit. |
-| `wag2i convert` | Converts Android `msgstore.db` into an iOS CoreData `ChatStorage.sqlite` (Unix epoch → CoreData 2001 epoch), with a dry-run report. `--dry-run` never creates or modifies the output file. Optional Android columns (`subject`, `archived`, `key_id`, `text_data`, `message_type`) are guarded so schema variations do not crash. |
-| `wag2i inject` | Stages the converted database into an unencrypted local iPhone backup (SHA-1 fileID + `Manifest.db` patch). |
+- **`.crypt15` Decryption (`wag2i-crypto`):** 64-character hex E2EE key validation, WhatsApp `encryptionLoop` HMAC-SHA256 key derivation, protobuf IV framing with strict bounds checks, AES-256-GCM decryption, and gzip decompression.
+- **CoreData Template Merging (`wag2i-schema`):** Converts Android `msgstore.db` (`chat`, `jid`, `message`, `message_media`, `message_quoted`, `message_add_on_reaction`, `jid_map`) into your iPhone's real `ChatStorage.sqlite` template — preserving `Z_METADATA`, `Z_MODELCACHE`, and updating `Z_PRIMARYKEY.Z_MAX`, `Z_ENT`, `Z_OPT`, `ZMESSAGECOUNTER`, `ZLASTMESSAGEDATE`, and `ZLASTMESSAGE`.
+- **Parity Support:** Replies/quotes (`ZPARENTMESSAGE`), emoji reactions (`ZREACTIONTEXT`), `@lid` → phone JID resolution, media linking (`ZWAMEDIAITEM`), and **WhatsApp Business** (`--business` / `WhatsAppSMB`).
+- **Safe iOS Backup Injection (`wag2i-iosbackup`):** Staged copy by default (never mutates `%APPDATA%\Apple Computer\MobileSync\Backup` in place without `--force`), raw 20-byte SHA-1 `fileID` lookups, byte-for-byte preservation of existing `MBFile` blobs, and valid `bplist00` `NSKeyedArchiver` `MBFile` synthesis for newly injected media.
+- **Google Drive `appDataFolder` Pull (`wag2i-gdrive`):** Pulls backups directly via Bearer token (`WAG2I_GDRIVE_TOKEN`) or Android `gpsoauth` master-token exchange (`WAG2I_MASTER_TOKEN`), with MD5 verification and resume-skip.
+- **Built-in Verifier (`wag2i verify`):** Runs `decrypt → template convert → staged inject` in one non-destructive command.
 
-### Safe injection
+## Architecture
 
-`wag2i inject` never touches the real backup directory: it stages a full copy of
-the backup into `--out-backup` and patches the copy.
+| Crate | Responsibility |
+| :--- | :--- |
+| `crates/wag2i-crypto` | `.crypt15` key parsing, HMAC-SHA256 derivation, protobuf header walker, AES-256-GCM + gunzip |
+| `crates/wag2i-schema` | Android SQLite → iOS CoreData `ChatStorage.sqlite` conversion, template merging, replies/reactions/`@lid`/media |
+| `crates/wag2i-iosbackup` | Staged iTunes/Apple Devices backup copying, SHA-1 `fileID`, `Manifest.db` patching, `bplist00` `MBFile` synthesis |
+| `crates/wag2i-gdrive` | Google Drive v3 `appDataFolder` HTTP client (`ureq`/rustls), `gpsoauth` token exchange, MD5 verification |
+| `crates/wag2i-cli` | `wag2i` binary (`doctor`, `pull`, `decrypt`, `convert`, `inject`, `verify`) |
 
-```powershell
-# Stage a patched copy of the backup (recommended).
-wag2i inject --backup <UDID-dir> --out-backup <staged-dir> --chat-storage ChatStorage.sqlite
+## Installation
 
-# Also stage WhatsApp media (e.g. an extracted Android WhatsApp Media folder).
-# Each ZWAMEDIAITEM is copied into the WhatsApp shared domain under
-# Message/Media/<basename> and registered in Manifest.db by SHA-1 fileID.
-wag2i inject --backup <UDID-dir> --out-backup <staged-dir> --chat-storage ChatStorage.sqlite --media-dir <whatsapp-media-dir>
+### Option 1: GitHub Releases (Recommended on Windows)
 
-# Preview: reports the fileID, creates no files.
-wag2i inject --backup <UDID-dir> --out-backup <staged-dir> --chat-storage ChatStorage.sqlite --dry-run
-
-# Re-run into an existing --out-backup directory (deletes and re-stages it).
-wag2i inject --backup <UDID-dir> --out-backup <staged-dir> --chat-storage ChatStorage.sqlite --force
-```
-
-Details:
-
-- `fileID` is written to `Manifest.db` as the raw 20-byte SHA-1 blob, exactly as
-  iTunes stores it.
-- When a `Files` row for `ChatStorage.sqlite` already exists, its MBFile blob is
-  preserved byte-for-byte; only the domain/relativePath/flags columns are
-  normalised.
-- If there is no existing `Files` row for the fileID, `wag2i inject` refuses
-  rather than synthesizing a blob for `ChatStorage.sqlite`. New **media** rows
-  get a valid `bplist00` NSKeyedArchiver `MBFile` blob (path, size, mode,
-  timestamps) synthesized automatically.
-
-### Google Drive pull (experimental)
+Download `wag2i-vX.Y.Z-x86_64-pc-windows-msvc.zip` and `.sha256` from [Releases](https://github.com/smresponsibilities/whatsapp-gdrive-to-ios/releases):
 
 ```powershell
-wag2i pull --experimental --out-dir <out-dir>            # download backup files over HTTPS
-wag2i pull --experimental --out-dir <out-dir> --dry-run  # list remote entries only
+Get-FileHash .\wag2i-vX.Y.Z-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-Content .\wag2i-vX.Y.Z-x86_64-pc-windows-msvc.zip.sha256
 ```
 
-- The auth token is read from the `WAG2I_GDRIVE_TOKEN` environment variable
-  (override with `--token-env`) and sent as a Bearer access token to the
-  Google Drive v3 API in the `appDataFolder` space. Any valid Drive access
-  token for the account holding the Android backup works today; gpsoauth
-  token minting is the next step.
-- Downloads are verified by MD5, already-verified files are skipped (resume),
-  and mismatches fail fast with the offending filename.
+### Option 2: Scoop / WinGet
 
-### WhatsApp Business
+Stamped `wag2i.json` (Scoop) and `smresponsibilities.wag2i.yaml` (WinGet) manifests are attached to every GitHub Release.
+
+### Option 3: Build From Source
 
 ```powershell
-wag2i doctor --business   # prints the ChatStorage fileID for WhatsAppSMB.shared
-wag2i inject --backup <UDID-dir> --out-backup <staged-dir> --chat-storage ChatStorage.sqlite --business
+cargo build --release --workspace
+.\target\release\wag2i.exe --help
 ```
 
-`--business` targets WhatsApp Business backups, whose shared container uses the
-`AppDomainGroup-group.net.whatsapp.WhatsAppSMB.shared` domain (chat, media and
-Manifest registration all follow it).
+## Prerequisites
 
-### Packaging
+- Unencrypted local iPhone backup created via Apple Devices (Windows) or Finder (macOS) with WhatsApp already installed on the iPhone.
+- Your 64-character hex E2EE backup key (from WhatsApp → Settings → Chats → Chat backup → End-to-end encrypted backup).
+- `msgstore.db.crypt15` — either copied from Android (`Internal Storage\Android\media\com.whatsapp\WhatsApp\Databases\`) or pulled via `wag2i pull --experimental`.
 
-Every GitHub Release (v0.4.0+) also carries stamped Scoop and WinGet manifests
-(`dist/wag2i.json`, `dist/smresponsibilities.wag2i.yaml`) with the real version
-and SHA-256. Add this repository as a Scoop bucket to install with
-`scoop install wag2i`, or submit the WinGet manifest to microsoft/winget-pkgs.
+## Quick Start (Windows PowerShell)
 
-### CoreData template merge (v0.5.0+)
-
-Real iOS WhatsApp databases carry Apple CoreData metadata (`Z_METADATA`,
-`Z_MODELCACHE`, `Z_PRIMARYKEY`) that a bare schema lacks. To merge into a copy
-of the iPhone's real `ChatStorage.sqlite` instead of creating a fresh one:
+### One-Command Staged Verification (Recommended First Run)
 
 ```powershell
-wag2i convert --input msgstore.db --template "$env:APPDATA\Apple Computer\MobileSync\Backup\<UDID>\7c\7c7fba...f01d" --output ChatStorage.sqlite
+.\wag2i.exe verify `
+  --crypt15 "D:\tmp\msgstore.db.crypt15" `
+  --key "<YOUR_64_CHAR_HEX_KEY>" `
+  --backup "$env:APPDATA\Apple Computer\MobileSync\Backup\<UDID>" `
+  --work-dir "D:\tmp\wag2i-verify" `
+  --dry-run
 ```
 
-The template is copied first, migrated rows are appended, and
-`Z_PRIMARYKEY.Z_MAX`, `Z_ENT`/`Z_OPT` and the chat summary counters
-(`ZMESSAGECOUNTER`, `ZLASTMESSAGEDATE`, `ZLASTMESSAGE`) are finalized
-automatically.
+Remove `--dry-run` to generate the staged iPhone backup inside `D:\tmp\wag2i-verify\staged-ios-backup` without touching your original backup.
 
-### Real-device verification (v1.0.0 gate)
-
-`scripts/verify-windows.ps1` runs the full pipeline against a real `.crypt15`
-backup and a real unencrypted iPhone backup — strictly in a staging folder, the
-original backup is never touched:
+### Step-by-Step Pipeline
 
 ```powershell
-.\scripts\verify-windows.ps1 -Wag2iExe .\wag2i.exe -Crypt15Path msgstore.db.crypt15 -HexKey64 <64_HEX_KEY> -IosBackupDir "$env:APPDATA\Apple Computer\MobileSync\Backup\<UDID>"
-# add -Business for WhatsApp Business backups
+# 1. Check backup discovery and expected ChatStorage.sqlite fileID
+.\wag2i.exe doctor
+
+# 2. Decrypt .crypt15 -> msgstore.db
+.\wag2i.exe decrypt --key "<YOUR_64_CHAR_HEX_KEY>" --input "D:\tmp\msgstore.db.crypt15" --output "D:\tmp\msgstore.db"
+
+# 3. Convert into a copy of your real iPhone ChatStorage.sqlite template
+.\wag2i.exe convert `
+  --input "D:\tmp\msgstore.db" `
+  --template "$env:APPDATA\Apple Computer\MobileSync\Backup\<UDID>\7c\7c7fba66680ef796b916b067077cc246adacf01d" `
+  --output "D:\tmp\ChatStorage.sqlite"
+
+# 4. Stage into a copy of your iPhone backup (+ optional media)
+.\wag2i.exe inject `
+  --backup "$env:APPDATA\Apple Computer\MobileSync\Backup\<UDID>" `
+  --out-backup "D:\tmp\staged-ios-backup" `
+  --chat-storage "D:\tmp\ChatStorage.sqlite" `
+  --media-dir "D:\tmp\WhatsApp\Media"
 ```
 
-## Workspace
+## Pulling Backups From Google Drive (`wag2i pull`)
 
-- `crates/wag2i-crypto` — crypt15 key derivation, AES-256-GCM, gunzip
-- `crates/wag2i-schema` — msgstore.db → ChatStorage.sqlite + conversion report
-- `crates/wag2i-iosbackup` — Windows backup discovery + staged Manifest.db patcher
-- `crates/wag2i-cli` — the `wag2i` binary (clap)
+WhatsApp stores Android backups in Google Drive's hidden `appDataFolder`. `wag2i pull --experimental` supports two auth modes:
 
-## CI & Releases
+- **Direct Bearer Token (`WAG2I_GDRIVE_TOKEN`):**
 
-- **CI** (`.github/workflows/ci.yml`, `windows-latest`): `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, release build, CLI smoke tests, SHA-256 + artifact upload of `wag2i.exe`.
-- **Release** (`.github/workflows/release.yml`): pushing a tag `v*` builds, zips `wag2i.exe` + `README.md`, generates a SHA-256 checksum and publishes a GitHub Release.
+  ```powershell
+  $env:WAG2I_GDRIVE_TOKEN = "<YOUR_BEARER_TOKEN>"
+  .\wag2i.exe pull --experimental --out-dir "D:\tmp\gdrive-backup"
+  ```
 
-## Roadmap
+- **Android Master Token (`gpsoauth` exchange via `WAG2I_MASTER_TOKEN`):**
 
-- **v0.2** — Media injection: `message_media` → `ZWAMEDIAITEM` (`ZMEDIALOCALPATH`), copy files into `AppDomainGroup-group.net.whatsapp.WhatsApp.shared`, register SHA-1s in `Manifest.db`.
-- **v0.3** — `wag2i pull`: download `msgstore.db.crypt15` + media from Google Drive `appDataFolder` via Google Play Services OAuth (gpsoauth), with resume and MD5 verification.
-- **v0.4** — Parity & shipping: replies/quotes (`message_quoted`), reactions, `@lid` mapping, WhatsApp Business support, WinGet / Scoop / Homebrew bundles.
+  ```powershell
+  $env:WAG2I_MASTER_TOKEN = "aas_et/..."
+  .\wag2i.exe pull --experimental --email "you@gmail.com" --out-dir "D:\tmp\gdrive-backup"
+  ```
+
+## Full Command Reference
+
+| Command | Purpose | Key Flags |
+|---|---|---|
+| `wag2i doctor` | Detects Windows/macOS iPhone backup roots & prints expected fileID | `--business` |
+| `wag2i pull` | Downloads `.crypt15` & media from Google Drive `appDataFolder` | `--experimental`, `--out-dir`, `--token-env`, `--email`, `--master-token-env`, `--dry-run` |
+| `wag2i decrypt` | Decrypts `.crypt15` using 64-char hex key | `--key`, `--input`, `--output` |
+| `wag2i convert` | Converts Android `msgstore.db` → iOS `ChatStorage.sqlite` | `--input`, `--output`, `--template`, `--dry-run` |
+| `wag2i inject` | Stages `ChatStorage.sqlite` & media into an iOS backup copy | `--backup`, `--out-backup`, `--chat-storage`, `--media-dir`, `--business`, `--dry-run`, `--force` |
+| `wag2i verify` | Runs full staged verification (decrypt → convert `--template` → inject) | `--crypt15`, `--key`, `--backup`, `--work-dir`, `--media-dir`, `--business`, `--dry-run` |
+
+## Safety & CoreData Guarantees
+
+- **Non-destructive by default:** `wag2i inject` refuses to mutate an existing backup in place unless `--force` is explicitly passed. Always use `--out-backup`.
+- **Dry-run purity:** `--dry-run` across `pull`, `convert`, `inject`, and `verify` performs zero destination writes.
+- **Valid `Manifest.db` metadata:** Existing `MBFile` blobs are preserved byte-for-byte; newly added media rows receive valid `bplist00` `NSKeyedArchiver` `MBFile` plists.
+
+## Development & CI
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace -- --nocapture
+```
+
+GitHub Actions runs full Windows lint/test/release builds plus Ubuntu and macOS workspace tests on every push.

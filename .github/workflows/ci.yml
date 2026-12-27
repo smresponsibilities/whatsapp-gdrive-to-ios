@@ -58,6 +58,7 @@ jobs:
           & $exe doctor
           & $exe doctor --business
           & $exe pull --help
+          & $exe verify --help
 
       - name: Generate SHA-256 checksum
         shell: pwsh

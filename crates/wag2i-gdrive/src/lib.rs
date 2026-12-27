@@ -236,6 +236,65 @@ impl DriveTransport for HttpDriveTransport {
     }
 }
 
+pub const DEFAULT_ANDROID_AUTH_URL: &str = "https://android.clients.google.com/auth";
+pub const WHATSAPP_ANDROID_PKG: &str = "com.whatsapp";
+pub const WHATSAPP_CLIENT_SIG: &str = "38a0f7d505fe18fec64fbf343ecaaaf310dbd799";
+pub const DRIVE_APPDATA_SERVICE: &str = "oauth2:https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/drive.file";
+
+#[derive(Debug, Clone)]
+pub struct GpsOAuthConfig {
+    pub email: String,
+    pub master_token: String,
+    pub android_id: String,
+    pub auth_url: String,
+}
+
+/// Exchanges a Google Android master token (`aas_et/...`) for a short-lived
+/// Drive `appDataFolder` Bearer access token via
+/// `android.clients.google.com/auth`.
+pub fn exchange_master_token(cfg: &GpsOAuthConfig) -> Result<String, GDriveError> {
+    if cfg.email.trim().is_empty() || cfg.master_token.trim().is_empty() {
+        return Err(GDriveError::MissingAuthToken("WAG2I_MASTER_TOKEN".into()));
+    }
+    let agent = ureq::AgentBuilder::new().build();
+    let resp = agent
+        .post(&cfg.auth_url)
+        .set("User-Agent", "WhatsApp/2.24.20.78 Android/14")
+        .send_form(&[
+            ("accountType", "HOSTED_OR_GOOGLE"),
+            ("Email", cfg.email.trim()),
+            ("has_permission", "1"),
+            ("EncryptedPasswd", cfg.master_token.trim()),
+            ("Token", cfg.master_token.trim()),
+            ("service", DRIVE_APPDATA_SERVICE),
+            ("source", "android"),
+            ("androidId", cfg.android_id.trim()),
+            ("app", WHATSAPP_ANDROID_PKG),
+            ("client_sig", WHATSAPP_CLIENT_SIG),
+            ("device_country", "us"),
+            ("operatorCountry", "us"),
+            ("lang", "en"),
+            ("sdk_version", "34"),
+        ])
+        .map_err(|e| GDriveError::Transport(format!("gpsoauth HTTP error: {e}")))?;
+
+    let body = resp
+        .into_string()
+        .map_err(|e| GDriveError::Transport(format!("gpsoauth body read error: {e}")))?;
+
+    for line in body.lines() {
+        if let Some(token) = line.strip_prefix("Auth=") {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+    Err(GDriveError::Transport(
+        "gpsoauth response did not contain an `Auth=` token (check master token or 2FA)".into(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,5 +509,45 @@ mod tests {
             payload
         );
         let _ = fs::remove_dir_all(out_dir);
+    }
+
+    #[test]
+    fn gpsoauth_exchange_parses_auth_token_over_local_server() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h.trim().is_empty() {
+                    break;
+                }
+            }
+            let body = "SID=abc\nAuth=ya29.mock-drive-appdata-token\nExpiry=3600\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let token = exchange_master_token(&GpsOAuthConfig {
+            email: "user@example.com".into(),
+            master_token: "aas_et/mock_master".into(),
+            android_id: "0123456789abcdef".into(),
+            auth_url: format!("http://{addr}/auth"),
+        })
+        .unwrap();
+
+        handle.join().unwrap();
+        assert_eq!(token, "ya29.mock-drive-appdata-token");
     }
 }
