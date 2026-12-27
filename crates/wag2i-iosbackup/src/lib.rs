@@ -254,10 +254,7 @@ enum FileIdForm {
 /// `(fileID storage form, existing MBFile blob)` for a `Files` row.
 type ManifestRow = (FileIdForm, Option<Vec<u8>>);
 
-fn find_files_row(
-    conn: &Connection,
-    file_id: &str,
-) -> Result<Option<ManifestRow>, BackupError> {
+fn find_files_row(conn: &Connection, file_id: &str) -> Result<Option<ManifestRow>, BackupError> {
     if let Some(file_blob) = conn
         .query_row(
             "SELECT file FROM Files WHERE fileID = ?1",
